@@ -1,0 +1,33 @@
+From dec9a19d14c4602ff1c81b129f0739639aaf694d Mon Sep 17 00:00:00 2001
+From: Diagnostic Build <diag@localhost>
+Date: Tue, 15 Dec 2026 20:55:33 +0530
+Subject: [PATCH] econet: nokia g-2425g: enable EcoNet BMT/BBT translation
+
+---
+ target/linux/econet/dts/en7528_nokia_g-2425g.dts | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/target/linux/econet/dts/en7528_nokia_g-2425g.dts b/target/linux/econet/dts/en7528_nokia_g-2425g.dts
+index c8daac1..aeaf69b 100644
+--- a/target/linux/econet/dts/en7528_nokia_g-2425g.dts
++++ b/target/linux/econet/dts/en7528_nokia_g-2425g.dts
+@@ -386,11 +386,14 @@
+ };
+ 
+ /*
+- * No "econet,bmt" here on purpose: this DTS must not let any driver write
+- * to the NAND. All partitions are read-only.
++ * Enable read-only EcoNet BBT/BMT translation (stock table size 250) so
++ * factory bad blocks anywhere below a partition (e.g. slot A / image1 /
++ * ubi / flag / ri / extfs) match the stock bootloader and kernel offsets.
+  */
+ &nand {
+ 	status = "okay";
++	econet,bmt;
++	econet,bbt-table-size = <250>;
+ 
+ 	partitions {
+ 		compatible = "fixed-partitions";
+-- 
+2.47.1.windows.1
+
