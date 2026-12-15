@@ -1,0 +1,65 @@
+From dec7df2dd709f02d7d28fd81cd9e6724de36a552 Mon Sep 17 00:00:00 2001
+From: Diagnostic Build <diag@localhost>
+Date: Tue, 15 Dec 2026 18:46:09 +0530
+Subject: [PATCH] econet: en7528: build pstore/ramoops into kernel for early
+ crash capture
+
+---
+ target/linux/econet/dts/en7528_nokia_g-2425g.dts | 2 +-
+ target/linux/econet/en7528/config-6.18           | 9 +++++++++
+ target/linux/econet/image/en7528.mk              | 2 +-
+ 3 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/target/linux/econet/dts/en7528_nokia_g-2425g.dts b/target/linux/econet/dts/en7528_nokia_g-2425g.dts
+index bb239ba..c8daac1 100644
+--- a/target/linux/econet/dts/en7528_nokia_g-2425g.dts
++++ b/target/linux/econet/dts/en7528_nokia_g-2425g.dts
+@@ -96,7 +96,7 @@
+ 		 * took over the running watchdog, stop feeding it -> reset.
+ 		 * airoha_wdt.nowayout: userspace can never switch it off.
+ 		 */
+-		bootargs = "console=ttyS0,115200 softlockup_panic=1 panic=5 oops=panic watchdog.open_timeout=120 airoha_wdt.nowayout=1";
++		bootargs = "console=ttyS0,115200 printk.devkmsg=on loglevel=8 softlockup_panic=1 panic=5 oops=panic watchdog.open_timeout=120 airoha_wdt.nowayout=1";
+ 	};
+ 
+ 	leds {
+diff --git a/target/linux/econet/en7528/config-6.18 b/target/linux/econet/en7528/config-6.18
+index aaa91fa..fadf283 100644
+--- a/target/linux/econet/en7528/config-6.18
++++ b/target/linux/econet/en7528/config-6.18
+@@ -199,11 +199,20 @@ CONFIG_PINCTRL_AIROHA=y
+ # CONFIG_PINCTRL_AIROHA_AN7583 is not set
+ # CONFIG_PINCTRL_AIROHA_EN7523 is not set
+ CONFIG_PINCTRL_AIROHA_EN7528=y
++CONFIG_PSTORE=y
++CONFIG_PSTORE_COMPRESS=y
++CONFIG_PSTORE_CONSOLE=y
++CONFIG_PSTORE_DEFAULT_KMSG_BYTES=10240
++CONFIG_PSTORE_PMSG=y
++CONFIG_PSTORE_RAM=y
+ CONFIG_PTP_1588_CLOCK_OPTIONAL=y
+ CONFIG_QUEUED_RWLOCKS=y
+ CONFIG_QUEUED_SPINLOCKS=y
+ CONFIG_RANDSTRUCT_NONE=y
+ CONFIG_RATIONAL=y
++CONFIG_REED_SOLOMON=y
++CONFIG_REED_SOLOMON_DEC8=y
++CONFIG_REED_SOLOMON_ENC8=y
+ CONFIG_REGMAP=y
+ CONFIG_REGMAP_IRQ=y
+ CONFIG_REGMAP_MMIO=y
+diff --git a/target/linux/econet/image/en7528.mk b/target/linux/econet/image/en7528.mk
+index 1b75470..7c1336a 100644
+--- a/target/linux/econet/image/en7528.mk
++++ b/target/linux/econet/image/en7528.mk
+@@ -91,6 +91,6 @@ define Device/nokia_g-2425g
+     check-size 34816k
+   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+   DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap \
+-    kmod-usb3 kmod-usb-ledtrig-usbport kmod-ramoops
++    kmod-usb3 kmod-usb-ledtrig-usbport
+ endef
+ TARGET_DEVICES += nokia_g-2425g
+-- 
+2.47.1.windows.1
+

@@ -234,6 +234,24 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Build diagnostic memdump helper
+        if: always()
+        run: |
+          CC=$(ls "$OPENWRT_DIR"/staging_dir/toolchain-*/bin/mipsel-openwrt-linux-gcc | head -n1)
+          if [ -x "$CC" ]; then
+            "$CC" -Os -static -s -o tools/test/memdump tools/test/memdump.c
+            ls -lh tools/test/memdump
+          fi
+
+      - name: Upload diagnostic memdump
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g2425g-memdump-${{ github.ref_name }}
+          path: tools/test/memdump
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Upload build logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
