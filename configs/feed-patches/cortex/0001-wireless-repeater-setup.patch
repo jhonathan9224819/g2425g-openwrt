@@ -1,0 +1,533 @@
+diff --git a/packages/luci-app-cortex/htdocs/luci-static/resources/cortex/set.css b/packages/luci-app-cortex/htdocs/luci-static/resources/cortex/set.css
+index f863ca1..61a44b5 100644
+--- a/packages/luci-app-cortex/htdocs/luci-static/resources/cortex/set.css
++++ b/packages/luci-app-cortex/htdocs/luci-static/resources/cortex/set.css
+@@ -317,6 +317,11 @@ body.u-wizard #maincontent > .alert-message { margin: 12px 12px 0; }
+ .u-wiz-body > .u-form { padding: 0; border: 0; background: none; }
+ .u-wiz-body .u-fctl > input, .u-wiz-body .u-fctl > select, .u-wiz-body .u-pw { max-width: 345px; }
+ .u-wiz-body .u-fctl > input, .u-wiz-body .u-fctl > select, .u-wiz-body .u-pw > input { height: 32px; font-size: 14px; }
++.u-wiz-rep-scan { display: flex; gap: 8px; max-width: 420px; align-items: center; }
++.u-wiz-rep-scan > select { flex: 1; min-width: 0; height: 32px; font-size: 13px; }
++.u-wiz-rep-scan > .btn { flex: none; height: 32px; white-space: nowrap; }
++.u-wiz-rep-status { margin-top: 4px; color: var(--u-t3); font-size: 12px; line-height: 16px; }
++.u-wiz-rep-status.u-bad { color: var(--u-wiz-err); }
+ .u-wiz-body .u-pw .u-pw-reveal { inset-block-start: 2px; }
+ .u-wiz-body .u-ferr { color: var(--u-wiz-err); font-size: 12px; }
+ .u-wiz-body .u-fradios { flex-direction: column; gap: 2px; }
+diff --git a/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/set/internet.js b/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/set/internet.js
+index a13ca8e..f0ef9c4 100644
+--- a/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/set/internet.js
++++ b/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/set/internet.js
+@@ -691,10 +691,11 @@ return view.extend({
+ 	edit(s) {
+ 		const n = s ? s['.name'] : null;
+ 
+-		if (s && EDITABLE.indexOf(s.proto) < 0) {
++		if (s && (EDITABLE.indexOf(s.proto) < 0 || !s.device)) {
+ 			cui.drawer(data.netLabel(n), () => E('div', {}, [
+-				set.info(_('The %s connection uses %s. Manage it in the full interface settings.').format(data.netLabel(n), TYPE[s.proto] || s.proto)),
+-				set.links([ [ _('Interface settings'), L.url('admin/network/network') ] ])
++				set.info(!s.device ? _('This connection does not use a physical port directly. Use Router setup to change Wireless repeater settings.') :
++					_('The %s connection uses %s. Manage it in the full interface settings.').format(data.netLabel(n), TYPE[s.proto] || s.proto)),
++				set.links([ !s.device ? [ _('Router setup'), L.url('admin/setup') ] : null, [ _('Interface settings'), L.url('admin/network/network') ] ].filter(Boolean))
+ 			]));
+ 			return;
+ 		}
+diff --git a/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/setup.js b/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/setup.js
+index 5e58c48..b0eb60d 100644
+--- a/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/setup.js
++++ b/packages/luci-app-cortex/htdocs/luci-static/resources/view/cortex/setup.js
+@@ -49,6 +49,7 @@
+ const callStatus = rpc.declare({ object: 'cortex.setup', method: 'status', expect: { '': {} } });
+ const callDone = rpc.declare({ object: 'cortex.setup', method: 'set_done', params: [ 'state' ], expect: { '': {} } });
+ const callPpe = rpc.declare({ object: 'cortex.setup', method: 'set_ppe', params: [ 'enabled' ], expect: { '': {} } });
++const callScan = rpc.declare({ object: 'iwinfo', method: 'scan', params: [ 'device' ], expect: { results: [] } });
+ /* the time zones, the country list, the password and the restart are
+    cortex/set.js's (Settings > Management uses the same) */
+ 
+@@ -83,6 +84,38 @@ const on = (v) => v == '1' || v === true;
+ const personal = set.personal;
+ const enc = set.enc;
+ const pad = (n) => String(n).padStart(2, '0');
++const REP_ENC = [
++	[ 'sae-mixed', _('WPA2/WPA3 Personal') ],
++	[ 'psk2', _('WPA2 Personal') ],
++	[ 'sae', _('WPA3 Personal') ],
++	[ 'psk-mixed', _('WPA/WPA2 Personal') ],
++	[ 'psk', _('WPA Personal') ],
++	[ 'owe', _('Enhanced Open (No Password)') ],
++	[ 'none', _('Open (No Password)') ]
++];
++
++/* iwinfo scan encryption object -> OpenWrt wireless encryption option */
++function scanEncryption(e) {
++	if (!e || !e.enabled)
++		return 'none';
++
++	const auth = Array.isArray(e.authentication) ? e.authentication : [];
++	const wpa = Array.isArray(e.wpa) ? e.wpa : [];
++
++	if (auth.indexOf('owe') >= 0)
++		return 'owe';
++	if (auth.indexOf('sae') >= 0 && auth.indexOf('psk') >= 0)
++		return 'sae-mixed';
++	if (auth.indexOf('sae') >= 0)
++		return 'sae';
++	if (auth.indexOf('psk') >= 0) {
++		if (wpa.indexOf(2) >= 0 && wpa.indexOf(1) >= 0)
++			return 'psk-mixed';
++		return wpa.indexOf(2) >= 0 ? 'psk2' : 'psk';
++	}
++
++	return 'psk2';
++}
+ 
+ /* 0 (too short) .. 4 (strong): length, kinds of characters, the obvious ones */
+ function strength(pw) {
+@@ -166,7 +199,10 @@ return view.extend({
+ 		const langs = uci.get('luci', 'languages') || {};
+ 		const ping = uci.sections('firewall', 'rule').filter((r) => r.name == 'Allow-Ping')[0];
+ 		const db = uci.sections('dropbear', 'dropbear')[0];
+-		const w = wan.wans().filter((s) => set.EDITABLE_PROTO.indexOf(s.proto) >= 0)[0] || null;
++		const sta = uci.get('wireless', 'repeater_sta') ||
++			uci.sections('wireless', 'wifi-iface').filter((s) => s.mode == 'sta')[0] || null;
++		const staNet = sta?.network || 'wwan';
++		const w = wan.wans().filter((s) => s['.name'] != staNet && set.EDITABLE_PROTO.indexOf(s.proto) >= 0)[0] || null;
+ 
+ 		this.st = st || null;
+ 		this.first = st ? !st.done : false;
+@@ -206,6 +242,10 @@ return view.extend({
+ 		const [ wport, wvid ] = String(w?.device || '').split('.');
+ 		const [ waddr, wbits ] = w?.proto == 'static' ? (set.cidr(w) || '').split('/') : [];
+ 		const ppeNext = this.ppe.next || (this.ppe.active ? 'on' : 'off');
++		const wwan = staNet ? uci.get('network', staNet) : null;
++		const relay = uci.get('network', 'stabridge')?.proto == 'relay' ? uci.get('network', 'stabridge') :
++			uci.sections('network', 'interface').filter((s) => s.proto == 'relay')[0] || null;
++		const defRepRadio = this.radios.find((d) => d.band == '5g')?.['.name'] || this.radios[0]?.['.name'] || 'radio0';
+ 
+ 		/* the current value of every setting the wizard offers */
+ 		this.cur = {
+@@ -235,6 +275,15 @@ return view.extend({
+ 			dhcpOn: !!dhcp && dhcp.ignore != '1',
+ 			dhcpStart: pool ? set.n2ip(pool.first) : '',
+ 			dhcpEnd: pool ? set.n2ip(pool.last) : '',
++			repSta: sta,
++			repOn: !!(sta && !on(sta.disabled) && wwan),
++			repMode: relay ? 'relayd' : 'wwan',
++			repRadio: sta?.device || defRepRadio,
++			repSsid: sta?.ssid || '',
++			repEnc: sta ? enc(sta) : 'sae-mixed',
++			repKey: sta?.key || '',
++			repRelay: relay,
++			repWwan: wwan,
+ 			wifiOn: this.radios.some((d, i) => !on(d.disabled) && aps[i] && !on(aps[i].disabled)),
+ 			wifiSplit: new Set(aps.filter(Boolean).map((s) => s.ssid)).size > 1,
+ 			ssid: aps.filter(Boolean)[0]?.ssid || 'OpenWrt',
+@@ -437,6 +486,7 @@ return view.extend({
+ 		const suggestPort = (!isPon(c.wport) && c.wport) || Array.from(ports).reverse().filter((p) => !guarded(p))[0] || '';
+ 		const isPort = (v) => v.mode == 'port';
+ 		const isFibre = (v) => v.mode == 'fibre';
++		const isRep = (v) => v.mode == 'repeater';
+ 		/* one-shot provisioning (cortex.voice status cwmp.provisioning):
+ 		 * the ISP's pre-configuration set up the fibre with a bootstrap
+ 		 * login and TR-069 waits for the customer's own login; the owner
+@@ -470,21 +520,27 @@ return view.extend({
+ 				: _('Tell the router how it reaches the Internet. Your provider tells you which type of connection to use; most modems and fibre boxes (ONTs) hand out an address automatically. On the fibre, providers that send their settings over it set the router up by themselves.'),
+ 			defaults: () => ({
+ 				/* a fresh fibre box: the fibre is the likely Internet */
+-				mode: isPon(c.wport) && this.fibreOk ? 'fibre' : c.wan ? 'port' : (c.lanGw ? 'gw' : (this.fibreOk ? 'fibre' : 'none')),
++				mode: c.repOn ? 'repeater' : (isPon(c.wport) && this.fibreOk ? 'fibre' : c.wan ? 'port' : (c.lanGw ? 'gw' : (this.fibreOk ? 'fibre' : 'none'))),
+ 				port: suggestPort, override: false, proto: c.wan ? c.wproto : (this.fibreOk && pw?.proto) || c.wproto,
+ 				address: c.waddr, netmask: c.wmask || '255.255.255.0', gateway: c.wgw, dns: c.wdns,
+ 				/* waiting: the login on the router is the provider's
+ 				 * temporary one, never shown as the owner's */
+ 				login: 'isp', user: waiting ? '' : c.wuser, pass: waiting ? '' : c.wpass, tagged: !!c.wvid, vlan: c.wvid,
+ 				ftagged: !!fibreVid, fvlan: fibreVid,
+-				gwaddr: c.lanGw, gwdns: c.lanDns, dhcpoff: c.lanGw ? !c.dhcpOn : true
++				gwaddr: c.lanGw, gwdns: c.lanDns, dhcpoff: c.lanGw ? !c.dhcpOn : true,
++				repMode: c.repMode || 'relayd',
++				repRadio: c.repRadio,
++				repSsid: c.repSsid,
++				repEnc: c.repEnc || 'sae-mixed',
++				repKey: c.repKey
+ 			}),
+ 			build: (f, d) => {
+ 				f.cards('mode', _('How is the router connected?'), d.mode, [
+ 					[ 'port', _('Ethernet port'), _('A modem, fibre box or another router\'s LAN port is cabled to this router.'), 'ethernet-port' ],
+ 					[ 'gw', _('Behind another router'), _('This router joins your main router\'s network, like an access point.'), 'router' ],
+ 					[ 'fibre', _('Fibre (GPON)'), this.fibreOk ? _('Your provider\'s fibre cable is plugged straight into this router.') : _('Fibre straight into this router. This firmware has no fibre support installed.'), 'cable', !this.fibreOk ],
+-					c.wan || c.lanGw ? [ 'none', _('Keep the current connection'), _('Nothing about the Internet connection changes.'), 'circle-check' ] :
++					[ 'repeater', _('Wireless repeater'), _('Connect over WiFi to your main router or phone hotspot without a cable.'), 'wifi', !this.radios.length ],
++					c.wan || c.lanGw || c.repOn ? [ 'none', _('Keep the current connection'), _('Nothing about the Internet connection changes.'), 'circle-check' ] :
+ 						[ 'none', _('Set it up later'), _('You can connect it later under Settings › Internet.'), 'clock' ]
+ 				], { help: _('The port you pick for the Internet stops serving local devices. With Fibre, this router replaces your provider\'s fibre box (ONT): it registers on the fibre with its own identity, as the stock firmware did.') });
+ 				f.text(_('Fibre'), fibreState, { show: isFibre });
+@@ -541,10 +597,142 @@ return view.extend({
+ 					validate: (v) => wan.dnsServers(v).every((ip) => set.IP4.test(ip)) ? null : _('Enter IPv4 addresses.') });
+ 				f.check('dhcpoff', _('Addresses'), d.dhcpoff, _('Let the main router hand out addresses (turn this router\'s DHCP server off)'), { toggle: true, icon: 'network',
+ 					show: (v) => v.mode == 'gw', help: _('Two DHCP servers on one network hand out conflicting addresses. Keep this on unless the main router\'s DHCP server is off.') });
++
++				f.cards('repMode', _('Repeater mode'), d.repMode, [
++					[ 'relayd', _('Same network (bridge)'), _('Devices stay on your main router\'s network and get addresses from it (recommended for a home router).'), 'network' ],
++					[ 'wwan', _('Separate network (NAT)'), _('Runs a separate private network behind this router (recommended for a phone hotspot or public WiFi).'), 'shield' ]
++				], { show: isRep });
++
++				let scanItems = [];
++				let scanGen = 0;
++				let autoScanned = false;
++				const scanSel = E('select', { 'class': 'cbi-input-select', 'aria-label': _('Nearby WiFi networks') }, [
++					E('option', { 'value': '' }, [ _('Click Scan to list nearby WiFi networks…') ])
++				]);
++				const scanBtn = E('button', { 'type': 'button', 'class': 'btn' }, [ _('Scan') ]);
++				const scanNote = E('div', { 'class': 'u-wiz-rep-status' }, [ '' ]);
++				const scanWrap = E('div', {}, [
++					E('div', { 'class': 'u-wiz-rep-scan' }, [ scanSel, scanBtn ]),
++					scanNote
++				]);
++				f.text(_('Nearby WiFi'), scanWrap, { show: isRep,
++					help: _('Pick your main router or phone hotspot from the list, or enter its WiFi name and password below.') });
++
++				const radioRow = f.select('repRadio', _('WiFi band'), d.repRadio,
++					this.radios.map((r) => [ r['.name'], `${BAND[r.band] || r.band} (${r['.name']})` ]),
++					{ show: isRep, help: _('Use 5 GHz for higher speed nearby or 2.4 GHz for longer range. Both local WiFi bands keep working.') });
++				const ssidRow = f.input('repSsid', _('Main WiFi name (SSID)'), d.repSsid,
++					{ show: isRep, validate: (v) => set.vSSID(v) });
++				const encRow = f.select('repEnc', _('Security'), d.repEnc, REP_ENC, { show: isRep });
++				f.input('repKey', _('Main WiFi password'), d.repKey, { show: (v) => isRep(v) && !set.isOpen(v.repEnc), password: true, trim: false,
++					help: _('The WiFi password of your main router or hotspot.'),
++					validate: (v, a) => v && v == c.repKey && a.repEnc == c.repEnc ? null : set.vPSK(v, v == c.repKey ? a.repEnc : null) });
++				f.text('', E('div', { 'class': 'u-sinfo' }, [ data.icon('info'), E('span', {}, [
++					_('Same network mode turns off this router\'s DHCP server so your main router assigns IP addresses. If your main router uses another subnet (for example 192.168.0.1), set an unused address on that subnet under Local network.') ]) ]),
++					{ show: (v) => isRep(v) && v.repMode == 'relayd' });
++
++				const runScan = () => {
++					const myGen = ++scanGen;
++					scanBtn.disabled = true;
++					scanBtn.textContent = _('Scanning…');
++					scanNote.className = 'u-wiz-rep-status';
++					scanNote.textContent = _('Scanning 5 GHz and 2.4 GHz networks…');
++
++					Promise.all(this.radios.map((r) => set.quiet(callScan(r['.name']), []).then((res) =>
++						(Array.isArray(res) ? res : (res?.results || [])).map((ap) => ({ r, ap }))))).then((lists) => {
++						if (myGen != scanGen)
++							return;
++
++						const seen = new Set();
++						const found = [];
++
++						lists.forEach((items) => items.forEach(({ r, ap }) => {
++							const ssid = String(ap?.ssid || '').trim();
++							if (!ssid) return;
++							const e = scanEncryption(ap.encryption);
++							const k = `${r['.name']}\0${ssid}\0${e}`;
++							if (seen.has(k)) return;
++							seen.add(k);
++							found.push({
++								radio: r['.name'],
++								band: BAND[r.band] || r.band,
++								ssid: ssid,
++								enc: e,
++								signal: typeof ap.signal == 'number' ? ap.signal : -100,
++								ch: ap.channel || ''
++							});
++						}));
++
++						found.sort((a, b) => b.signal - a.signal || a.ssid.localeCompare(b.ssid));
++						scanItems = found;
++						dom.content(scanSel, [
++							E('option', { 'value': '' }, [ found.length ? _('Select a WiFi network… (%d found)').format(found.length) : _('No nearby networks found — enter SSID below') ])
++						].concat(found.map((item, idx) => E('option', { 'value': String(idx) }, [
++							`${item.ssid} (${item.band}${item.ch ? ` · ch ${item.ch}` : ''} · ${item.signal} dBm · ${set.SEC_NAME[item.enc] || item.enc})`
++						]))));
++
++						const curSsid = f.values().repSsid;
++						const matchIdx = curSsid ? found.findIndex((x) => x.ssid == curSsid && x.radio == f.values().repRadio) : -1;
++						if (matchIdx >= 0)
++							scanSel.value = String(matchIdx);
++
++						scanNote.textContent = found.length ? _('Select a network above to fill band, SSID and security automatically.') :
++							_('No networks reported. Click Scan again or type the WiFi details below.');
++					}).catch((e) => {
++						if (myGen != scanGen) return;
++						scanNote.className = 'u-wiz-rep-status u-bad';
++						scanNote.textContent = _('Scan failed (%s). Enter WiFi details manually below.').format(e?.message || e);
++					}).finally(() => {
++						if (myGen == scanGen) {
++							scanBtn.disabled = false;
++							scanBtn.textContent = _('Scan again');
++						}
++					});
++				};
++
++				scanBtn.addEventListener('click', runScan);
++				scanSel.addEventListener('change', () => {
++					const item = scanItems[+scanSel.value];
++					if (!item) return;
++					if (radioRow?.ctl) radioRow.ctl.value = item.radio;
++					ssidRow?.set?.(item.ssid);
++					if (encRow?.ctl) encRow.ctl.value = item.enc;
++					f.changed();
++				});
++				f.node.addEventListener('cortex-form-change', () => {
++					if (!autoScanned && this.radios.length && f.values().mode == 'repeater') {
++						autoScanned = true;
++						runScan();
++					}
++				});
+ 			},
+ 			stage: (v) => {
++				const dropRepeater = () => {
++					const staSid = c.repSta?.['.name'] || (uci.get('wireless', 'repeater_sta') ? 'repeater_sta' : null);
++					const sNet = c.repSta?.network || 'wwan';
++
++					if (staSid && uci.get('wireless', staSid))
++						uci.remove('wireless', staSid);
++					if (uci.get('network', 'stabridge'))
++						uci.remove('network', 'stabridge');
++					if (sNet && uci.get('network', sNet))
++						wan.drop(sNet);
++				};
++				const setZone = (zoneName, ifName, include) => {
++					const z = uci.sections('firewall', 'zone').filter((x) => x.name == zoneName)[0];
++					if (!z) return;
++					const list = L.toArray(z.network);
++					const has = list.indexOf(ifName) >= 0;
++
++					if (include && !has)
++						set.put('firewall', z['.name'], 'network', list.concat([ ifName ]));
++					else if (!include && has)
++						set.put('firewall', z['.name'], 'network', list.filter((x) => x != ifName));
++				};
++
+ 				/* the provider's own setup stays: its login comes over TR-069 */
+ 				if (byIsp(v)) {
++					dropRepeater();
+ 					set.put('g2425g-fibre', 'main', 'enabled', '1');
+ 					return;
+ 				}
+@@ -552,6 +740,10 @@ return view.extend({
+ 					const n = c.wan?.['.name'] || null;
+ 					const fib = v.mode == 'fibre';
+ 
++					dropRepeater();
++					if (c.repRelay && !c.dhcpOn && this.dhcpSid && !this.val('local'))
++						set.put('dhcp', this.dhcpSid, 'ignore', null);
++
+ 					wan.save(n, {
+ 						port: fib ? pon : v.port, tagged: fib ? v.ftagged : v.tagged, vlan: fib ? v.fvlan : v.vlan, proto: v.proto,
+ 						address: v.address, netmask: v.netmask, gateway: v.gateway, user: v.user, pass: v.pass,
+@@ -576,11 +768,65 @@ return view.extend({
+ 				else if (v.mode == 'gw' && c.lanStatic) {
+ 					const dns = wan.dnsServers(v.gwdns);
+ 
++					dropRepeater();
+ 					set.put('network', 'lan', 'gateway', v.gwaddr);
+ 					set.put('network', 'lan', 'dns', dns.length ? dns : [ v.gwaddr ]);
+ 					if (this.dhcpSid)
+ 						set.put('dhcp', this.dhcpSid, 'ignore', v.dhcpoff ? '1' : null);
+ 				}
++				else if (v.mode == 'repeater') {
++					const bridge = v.repMode == 'relayd';
++					const lanIp = this.val('local')?.address || c.lanIp || '192.168.1.254';
++					const staSid = c.repSta?.['.name'] || 'repeater_sta';
++
++					if (c.repSta?.network && c.repSta.network != 'wwan' && uci.get('network', c.repSta.network))
++						wan.drop(c.repSta.network);
++
++					if (!uci.get('network', 'wwan'))
++						uci.add('network', 'interface', 'wwan');
++					set.put('network', 'wwan', 'proto', 'dhcp');
++					set.put('network', 'wwan', 'device', null);
++
++					if (bridge) {
++						if (!uci.get('network', 'stabridge'))
++							uci.add('network', 'interface', 'stabridge');
++						set.put('network', 'stabridge', 'proto', 'relay');
++						set.put('network', 'stabridge', 'network', [ 'lan', 'wwan' ]);
++						set.put('network', 'stabridge', 'forward_bcast', '1');
++						set.put('network', 'stabridge', 'forward_dhcp', '1');
++						set.put('network', 'stabridge', 'ipaddr', lanIp);
++					}
++					else if (uci.get('network', 'stabridge')) {
++						uci.remove('network', 'stabridge');
++					}
++
++					setZone('lan', 'wwan', bridge);
++					setZone('wan', 'wwan', !bridge);
++
++					/* let wwan's DHCP client handle the router's default route and DNS */
++					if (c.lanGw) {
++						set.put('network', 'lan', 'gateway', null);
++						set.put('network', 'lan', 'dns', null);
++					}
++					if (this.dhcpSid) {
++						if (bridge)
++							set.put('dhcp', this.dhcpSid, 'ignore', '1');
++						else if (c.repRelay && !c.dhcpOn && !this.val('local'))
++							set.put('dhcp', this.dhcpSid, 'ignore', null);
++					}
++
++					set.put('wireless', v.repRadio, 'disabled', null);
++					set.put('wireless', v.repRadio, 'channel', 'auto');
++					if (!uci.get('wireless', staSid))
++						uci.add('wireless', 'wifi-iface', staSid);
++					set.put('wireless', staSid, 'device', v.repRadio);
++					set.put('wireless', staSid, 'network', 'wwan');
++					set.put('wireless', staSid, 'mode', 'sta');
++					set.put('wireless', staSid, 'ssid', v.repSsid);
++					set.put('wireless', staSid, 'encryption', v.repEnc);
++					set.put('wireless', staSid, 'key', set.isOpen(v.repEnc) ? null : v.repKey);
++					set.put('wireless', staSid, 'disabled', null);
++				}
+ 			},
+ 			review: (v) => {
+ 				if (byIsp(v))
+@@ -605,6 +851,23 @@ return view.extend({
+ 					];
+ 				}
+ 
++				if (v.mode == 'repeater') {
++					const rObj = this.radios.find((r) => r['.name'] == v.repRadio);
++					const band = BAND[rObj?.band] || v.repRadio;
++					const same = c.repOn && v.repMode == c.repMode && v.repRadio == c.repRadio &&
++						v.repSsid == c.repSsid && v.repEnc == c.repEnc &&
++						(set.isOpen(v.repEnc) || v.repKey == c.repKey);
++
++					if (same)
++						return [];
++
++					return [
++						[ _('Internet'), _('Wireless repeater · %s (%s)').format(v.repSsid, band) ],
++						[ _('Repeater mode'), v.repMode == 'relayd' ? _('Same network (bridge)') : _('Separate network (NAT)') ],
++						v.repMode == 'relayd' ? [ _('DHCP server'), _('Off: the main router hands out addresses') ] : null
++					].filter(Boolean);
++				}
++
+ 				return [];
+ 			}
+ 		};
+@@ -734,14 +997,28 @@ return view.extend({
+ 			}
+ 		};
+ 
+-		const gwOff = () => { const i = this.val('internet'); return i?.mode == 'gw' && i.dhcpoff; };
++		const gwOff = () => {
++			const i = this.val('internet');
++			return (i?.mode == 'gw' && i.dhcpoff) || (i?.mode == 'repeater' && i.repMode == 'relayd');
++		};
+ 
+ 		const local = {
+ 			id: 'local', icon: 'network', label: _('Local network'),
+ 			title: _('Your local network'),
+ 			intro: _('Devices at home get addresses from the router on its own network. The defaults suit almost every home; change them only if they clash with another network you connect to, such as a VPN or another router.'),
+ 			when: () => c.lanStatic,
+-			defaults: () => ({ address: c.lanIp, mask: MASKS.some(([ b ]) => b == c.lanBits) ? c.lanBits : '24', dhcp: c.dhcpOn, start: c.dhcpStart, end: c.dhcpEnd }),
++			defaults: () => {
++				const inet = this.val('internet');
++				const leftBridge = inet && inet.mode != 'gw' && !(inet.mode == 'repeater' && inet.repMode == 'relayd');
++
++				return {
++					address: c.lanIp,
++					mask: MASKS.some(([ b ]) => b == c.lanBits) ? c.lanBits : '24',
++					dhcp: c.dhcpOn || !!(leftBridge && (c.lanGw || c.repRelay)),
++					start: c.dhcpStart,
++					end: c.dhcpEnd
++				};
++			},
+ 			build: (f, d) => {
+ 				let last = [ d.address, d.mask ];
+ 				const rows = {};
+@@ -1340,10 +1617,17 @@ return view.extend({
+ 
+ 			return ap && !on(ap.disabled) && !on(uci.get('wireless', d['.name'], 'disabled')) ? `${ap.ssid} (${BAND[d.band] || d.band})` : null;
+ 		}).filter(Boolean);
+-		const w = wan.wans()[0];
++		const sta = uci.get('wireless', 'repeater_sta') ||
++			uci.sections('wireless', 'wifi-iface').filter((s) => s.mode == 'sta')[0];
++		const staLive = sta && !on(sta.disabled) ? this.live[sta.network || 'wwan'] : null;
++		const staNet = sta?.network || 'wwan';
++		const w = wan.wans().filter((s) => s['.name'] != staNet)[0];
+ 		const live = w ? this.live[w['.name']] : null;
+ 		const gw = this.snap?.uplink;
+-		const inet = newIp ? null : live?.up ? _('Connected (%s, %s)').format(data.netLabel(w['.name']), (live['ipv4-address'] || [])[0]?.address || '-') :
++		const inet = newIp ? null : (sta && !on(sta.disabled)) ? (staLive?.up ?
++				_('Wireless repeater · %s (%s)').format(sta.ssid || '-', (staLive['ipv4-address'] || [])[0]?.address || '-') :
++				_('Wireless repeater · %s (connecting)').format(sta.ssid || '-')) :
++			live?.up ? _('Connected (%s, %s)').format(data.netLabel(w['.name']), (live['ipv4-address'] || [])[0]?.address || '-') :
+ 			w ? _('Not connected yet: check the cable to your modem or fibre box, or the details from your provider.') :
+ 			gw ? _('Through %s').format(gw.gateway) : _('Not set up');
+ 		const kv = (k, v) => [ E('dt', {}, [ k ]), E('dd', {}, [ v ]) ];
+diff --git a/packages/luci-app-cortex/root/usr/share/rpcd/acl.d/luci-app-cortex.json b/packages/luci-app-cortex/root/usr/share/rpcd/acl.d/luci-app-cortex.json
+index 46c4c4c..7778f3c 100644
+--- a/packages/luci-app-cortex/root/usr/share/rpcd/acl.d/luci-app-cortex.json
++++ b/packages/luci-app-cortex/root/usr/share/rpcd/acl.d/luci-app-cortex.json
+@@ -11,7 +11,7 @@
+ 				"network.wireless": [ "status" ],
+ 				"luci-rpc": [ "getNetworkDevices", "getWirelessDevices", "getHostHints", "getDHCPLeases" ],
+ 				"luci": [ "getBuiltinEthernetPorts", "getTimezones", "getLEDs" ],
+-				"iwinfo": [ "info", "assoclist", "freqlist", "txpowerlist", "countrylist" ],
++				"iwinfo": [ "info", "assoclist", "freqlist", "txpowerlist", "countrylist", "scan" ],
+ 				"file": [ "read", "list", "exec" ],
+ 				"uci": [ "get", "changes" ],
+ 				"cortex.clientid": [ "list", "history", "get_settings" ],
+@@ -65,7 +65,7 @@
+ 		"read": {
+ 			"ubus": {
+ 				"cortex.setup": [ "status" ],
+-				"iwinfo": [ "countrylist" ]
++				"iwinfo": [ "countrylist", "scan" ]
+ 			},
+ 			"uci": [ "cortex", "dropbear", "luci", "adblock-fast", "upnpd" ]
+ 		},
+diff --git a/packages/luci-app-cortex/tests/setup/smoke.js b/packages/luci-app-cortex/tests/setup/smoke.js
+index a6cc364..cf6afe0 100644
+--- a/packages/luci-app-cortex/tests/setup/smoke.js
++++ b/packages/luci-app-cortex/tests/setup/smoke.js
+@@ -635,5 +635,47 @@ const sec = (conf, sid) => uci.get(conf, sid);
+ 	check(JSON.stringify(wiz('dhcp', { user: 'n', pass: 'x', proto: 'pppoe' })).indexOf('set network wan ipv6 auto') > 0, 'wizard: new PPPoE writes ipv6 auto');
+ }
+ 
++/* ---- 7. wireless repeater: relayd bridge, wwan NAT, and clean switch back ---- */
++{
++	uci = new Uci(FRESH);
++	tasks.length = 0;
++	const w = wizard();
++	w.prepare(loadResults({ done: false, password_set: true, flavour: 'release', ppe: PPE }));
++
++	check(w.steps.find((s) => s.id == 'internet').defaults().repRadio == 'radio1', 'repeater default prefers 5 GHz radio');
++	confirm(w, 'internet', { mode: 'repeater', repMode: 'relayd', repRadio: 'radio1', repSsid: 'MainRouter', repEnc: 'psk2', repKey: 'secret1234' });
++	w.stageAll();
++
++	check(sec('network', 'wwan')?.proto == 'dhcp', 'repeater relayd: wwan DHCP interface');
++	check(sec('network', 'stabridge')?.proto == 'relay' && sec('network', 'stabridge').ipaddr == '192.168.1.254', 'repeater relayd: stabridge staged');
++	check(JSON.stringify(sec('firewall', 'zl').network) == JSON.stringify([ 'lan', 'wwan' ]), 'repeater relayd: wwan in lan firewall zone');
++	check(sec('dhcp', 'lan').ignore == '1', 'repeater relayd: LAN DHCP disabled');
++	check(sec('wireless', 'radio1').disabled == null && sec('wireless', 'radio1').channel == 'auto', 'repeater relayd: uplink radio enabled on auto channel');
++	check(sec('wireless', 'repeater_sta')?.mode == 'sta' && sec('wireless', 'repeater_sta').ssid == 'MainRouter' && sec('wireless', 'repeater_sta').key == 'secret1234', 'repeater relayd: STA interface staged');
++
++	const rev = Object.fromEntries(w.summary().map((r) => [ r.step.id, r ]));
++	check(/MainRouter/.test(rev.internet.lines[0]?.[1] || ''), `repeater review mentions SSID (${rev.internet.lines[0]?.[1]})`);
++
++	/* re-prepare sees active repeater and switches cleanly to wwan NAT, then port */
++	const w2 = wizard();
++	w2.prepare(loadResults({ done: true, password_set: true, flavour: 'release', ppe: PPE }));
++	check(w2.steps.find((s) => s.id == 'internet').defaults().mode == 'repeater' && w2.steps.find((s) => s.id == 'internet').defaults().repSsid == 'MainRouter',
++		're-run detects active wireless repeater');
++	confirm(w2, 'internet', { mode: 'repeater', repMode: 'wwan', repRadio: 'radio0', repSsid: 'PhoneHotspot', repEnc: 'none', repKey: '' });
++	w2.stageAll();
++	check(sec('network', 'stabridge') == null, 'repeater wwan: stabridge removed');
++	check(JSON.stringify(sec('firewall', 'zl').network) == JSON.stringify([ 'lan' ]) && sec('firewall', 'zw').network.includes('wwan'), 'repeater wwan: wwan moved to wan zone');
++	check(sec('dhcp', 'lan').ignore == null, 'repeater wwan: LAN DHCP re-enabled');
++	check(sec('wireless', 'repeater_sta').key == null && sec('wireless', 'repeater_sta').encryption == 'none', 'repeater wwan: open hotspot clears PSK');
++
++	/* switch back to Ethernet port clears all repeater sections */
++	const w3 = wizard();
++	w3.prepare(loadResults({ done: true, password_set: true, flavour: 'release', ppe: PPE }));
++	confirm(w3, 'internet', { mode: 'port', port: 'lan4', proto: 'dhcp' });
++	w3.stageAll();
++	check(sec('wireless', 'repeater_sta') == null && sec('network', 'wwan') == null && sec('network', 'stabridge') == null, 'switch back to port cleans up repeater');
++	check(!sec('firewall', 'zw').network.includes('wwan'), 'switch back to port drops wwan from firewall zone');
++}
++
+ print(`setup wizard smoke test: ${passed} passed, ${failed} failed`);
+ System.exit(failed ? 1 : 0);
