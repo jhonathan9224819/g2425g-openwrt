@@ -1,0 +1,53 @@
+#!/bin/sh
+# Baked into /rom: runs on first boot and after every factory reset.
+
+for svc in g2425g-controls g2425g-extras g2425g-leds; do
+	[ -x "/etc/init.d/$svc" ] && /etc/init.d/"$svc" enable >/dev/null 2>&1 || true
+done
+
+# Lock online firmware updates so customised builds cannot be overwritten
+if uci -q show cortex-update >/dev/null 2>&1; then
+	uci -q set cortex-update.settings=settings || true
+	uci set cortex-update.settings.enabled='0'
+	uci set cortex-update.settings.auto_install='0'
+	uci set cortex-update.settings.disabled='1'
+	uci commit cortex-update >/dev/null 2>&1 || true
+fi
+
+# Register custom files in /etc/sysupgrade.conf
+touch /etc/sysupgrade.conf
+for f in \
+	/etc/hotplug.d/iface/85-relayd \
+	/etc/hotplug.d/iface/99-g2425g-leds \
+	/etc/hotplug.d/net/85-wifi-leds \
+	/etc/hotplug.d/net/99-g2425g-leds \
+	/etc/rc.wps/10-g2425g-wps-led \
+	/etc/init.d/g2425g-controls \
+	/etc/init.d/g2425g-extras \
+	/usr/libexec/g2425g-leds \
+	/usr/libexec/g2425g-controls \
+	/usr/sbin/g2425g-extras-tick \
+	/usr/share/hostap/hostapd.uc \
+	/usr/share/hostap/wpa_supplicant.uc \
+	/usr/share/rpcd/ucode/cortex-update.uc \
+	/usr/share/rpcd/ucode/g2425g \
+	/usr/share/rpcd/ucode/g2425g_extras.uc \
+	/usr/share/rpcd/acl.d/luci-app-g2425g-modes.json \
+	/usr/share/luci/menu.d/luci-app-g2425g-modes.json \
+	/www/cgi-bin/g2425g-usb \
+	/www/luci-static/resources/g2425g/extras.js \
+	/www/luci-static/resources/g2425g/extras.css \
+	/www/luci-static/resources/view/network/g2425g-portal.js \
+	/www/luci-static/resources/view/network/g2425g-modes.js; do
+	grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
+done
+
+# Ensure cron tick entries for controls & extras watchdog
+CRON=/etc/crontabs/root
+touch "$CRON"
+grep -qF '/usr/libexec/g2425g-controls cron' "$CRON" 2>/dev/null || echo '* * * * * /usr/libexec/g2425g-controls cron' >> "$CRON"
+grep -qF '/usr/sbin/g2425g-extras-tick' "$CRON" 2>/dev/null || echo '* * * * * /usr/sbin/g2425g-extras-tick' >> "$CRON"
+/etc/init.d/cron enable >/dev/null 2>&1 || true
+
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*
+exit 0

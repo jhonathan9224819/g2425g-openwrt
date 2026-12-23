@@ -1,0 +1,54 @@
+{
+	"admin/settings/modes": {
+		"title": "Modes & Repeater",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "network/g2425g-portal"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-g2425g-modes"
+			]
+		}
+	},
+	"admin/settings/usage": {
+		"title": "Data Usage",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "network/g2425g-portal"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-g2425g-modes"
+			]
+		}
+	},
+	"admin/network/g2425g-modes": {
+		"title": "Router Modes",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "network/g2425g-portal"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-g2425g-modes"
+			]
+		}
+	},
+	"admin/network/g2425g-usage": {
+		"title": "Data Usage & Traffic",
+		"order": 6,
+		"action": {
+			"type": "view",
+			"path": "network/g2425g-portal"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-g2425g-modes"
+			]
+		}
+	}
+}

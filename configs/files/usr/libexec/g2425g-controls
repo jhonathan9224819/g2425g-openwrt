@@ -1,0 +1,1079 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { readfile, writefile, access, popen, lsdir, unlink } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+import * as socket from 'socket';
+
+const CONTROLS_PATH = '/etc/g2425g_controls.json';
+const STATE_PATH = '/var/run/g2425g_controls_state.json';
+const OFFLOAD_SAVED_PATH = '/var/run/g2425g_offload_saved.json';
+const IFB_DEV = 'ifb-g24ctrl';
+const NFT_BRIDGE_TABLE = 'g2425g_ctrl';
+
+const DNS_CATEGORIES = {
+	ads: [
+		'doubleclick.net', 'googlesyndication.com', 'googleadservices.com',
+		'adservice.google.com', 'ads.youtube.com', 'pagead2.googlesyndication.com',
+		'adnxs.com', 'adsrvr.org', 'advertising.com', 'taboola.com', 'outbrain.com',
+		'scorecardresearch.com', 'popads.net', 'propellerads.com'
+	],
+	adult: [
+		'pornhub.com', 'xvideos.com', 'xnxx.com', 'xhamster.com', 'redtube.com',
+		'youporn.com', 'onlyfans.com', 'chaturbate.com', 'stripchat.com', 'bongacams.com'
+	],
+	social: [
+		'facebook.com', 'fbcdn.net', 'instagram.com', 'cdninstagram.com',
+		'tiktok.com', 'tiktokcdn.com', 'snapchat.com', 'twitter.com', 'x.com',
+		'reddit.com', 'redd.it', 'pinterest.com', 'threads.net'
+	],
+	streaming: [
+		'youtube.com', 'youtu.be', 'googlevideo.com', 'netflix.com', 'nflxvideo.net',
+		'twitch.tv', 'ttvnw.net', 'hotstar.com', 'primevideo.com', 'disneyplus.com',
+		'hulu.com', 'spotify.com'
+	],
+	gaming: [
+		'roblox.com', 'rbxcdn.com', 'steampowered.com', 'steamcommunity.com',
+		'epicgames.com', 'fortnite.com', 'riotgames.com', 'valorant.com',
+		'minecraft.net', 'ea.com', 'battle.net', 'twitch.tv', 'discord.com'
+	]
+};
+
+function sh_quote(s) {
+	return "'" + replace(s + '', "'", "'\\''") + "'";
+}
+
+function run_cmd(cmd) {
+	let fd = popen(cmd);
+	if (!fd) return '';
+	let txt = fd.read('all') || '';
+	fd.close();
+	return txt;
+}
+
+function first_str(v) {
+	if (type(v) == 'array') return length(v) > 0 ? (v[0] + '') : '';
+	return (v != null) ? (v + '') : '';
+}
+
+function normalize_mac_lc(raw) {
+	let h = replace(lc(trim((raw || '') + '')), /[^0-9a-f]/g, '');
+	if (length(h) != 12) return '';
+	return sprintf('%s:%s:%s:%s:%s:%s',
+		substr(h, 0, 2), substr(h, 2, 2), substr(h, 4, 2),
+		substr(h, 6, 2), substr(h, 8, 2), substr(h, 10, 2));
+}
+
+function sanitize_ports(raw) {
+	let out = [];
+	let seen = {};
+	for (let tok in split(trim((raw || '') + ''), /[ \t,;]+/)) {
+		if (!tok) continue;
+		let m1 = match(tok, /^(\d{1,5})$/);
+		let m2 = match(tok, /^(\d{1,5})-(\d{1,5})$/);
+		if (m1) {
+			let p = int(m1[1]);
+			if (p >= 1 && p <= 65535 && !seen[tok]) { seen[tok] = true; push(out, '' + p); }
+		} else if (m2) {
+			let a = int(m2[1]), b = int(m2[2]);
+			if (a >= 1 && b <= 65535 && a < b) {
+				let s = `${a}-${b}`;
+				if (!seen[s]) { seen[s] = true; push(out, s); }
+			}
+		}
+		if (length(out) >= 16) break;
+	}
+	return out;
+}
+
+function sanitize_domain(raw) {
+	let d = lc(trim((raw || '') + ''));
+	d = replace(d, /^https?:\/\//, '');
+	d = replace(d, /\/.*$/, '');
+	d = replace(d, /^\*\./, '');
+	d = replace(d, /^www\./, '');
+	if (!d || length(d) > 128) return '';
+	if (!match(d, /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/)) return '';
+	return d;
+}
+
+function discover_lan_br(ctx) {
+	let dev = first_str(ctx.get('network', 'lan', 'device'));
+	if (dev && access(`/sys/class/net/${dev}`)) return dev;
+	if (access('/sys/class/net/br-lan')) return 'br-lan';
+	return dev || 'br-lan';
+}
+
+function discover_lan_cidr(ctx, lan_br) {
+	let raw = trim(run_cmd(`ip -4 -o addr show dev ${sh_quote(lan_br)} 2>/dev/null | awk '{print $4}' | head -n1`));
+	if (match(raw, /^\d+\.\d+\.\d+\.\d+\/\d+$/)) {
+		let p = split(raw, '/');
+		let ip_p = split(p[0], '.');
+		let mask = int(p[1]);
+		if (mask >= 8 && mask <= 32) {
+			let ipn = (int(ip_p[0]) << 24) | (int(ip_p[1]) << 16) | (int(ip_p[2]) << 8) | int(ip_p[3]);
+			let m = mask == 32 ? 0xffffffff : ((0xffffffff << (32 - mask)) & 0xffffffff);
+			let net = ipn & m;
+			return sprintf('%d.%d.%d.%d/%d', (net >> 24) & 255, (net >> 16) & 255, (net >> 8) & 255, net & 255, mask);
+		}
+	}
+	let cfg_ip = first_str(ctx.get('network', 'lan', 'ipaddr'));
+	let mc = match(cfg_ip, /^(\d+)\.(\d+)\.(\d+)\.(\d+)(?:\/(\d+))?/);
+	if (mc) {
+		let mask = mc[5] ? int(mc[5]) : 24;
+		if (mask >= 8 && mask <= 32) {
+			let ipn = (int(mc[1]) << 24) | (int(mc[2]) << 16) | (int(mc[3]) << 8) | int(mc[4]);
+			let m = mask == 32 ? 0xffffffff : ((0xffffffff << (32 - mask)) & 0xffffffff);
+			let net = ipn & m;
+			return sprintf('%d.%d.%d.%d/%d', (net >> 24) & 255, (net >> 16) & 255, (net >> 8) & 255, net & 255, mask);
+		}
+	}
+	return '192.168.1.0/24';
+}
+
+function discover_lan_ipv4(ctx, lan_br) {
+	let raw = trim(run_cmd(`ip -4 -o addr show dev ${sh_quote(lan_br)} 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1`));
+	if (match(raw, /^\d+\.\d+\.\d+\.\d+$/)) return raw;
+	let cfg_ip = first_str(ctx.get('network', 'lan', 'ipaddr'));
+	return replace(cfg_ip, /\/\d+$/, '');
+}
+
+function discover_lan_bcast(lan_br) {
+	let raw = trim(run_cmd(`ip -4 -o addr show dev ${sh_quote(lan_br)} 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="brd") {print $(i+1); exit}}'`));
+	if (match(raw, /^\d+\.\d+\.\d+\.\d+$/)) return raw;
+	return '255.255.255.255';
+}
+
+function discover_dnsmasq_confdir() {
+	for (let fn in (lsdir('/var/etc') || [])) {
+		if (!match(fn, /^dnsmasq\.conf/)) continue;
+		let raw = readfile(`/var/etc/${fn}`) || '';
+		for (let ln in split(raw, '\n')) {
+			let m = match(trim(ln), /^conf-dir=(.+)$/);
+			if (m && access(trim(m[1]))) return trim(m[1]);
+		}
+	}
+	if (access('/tmp/dnsmasq.d')) return '/tmp/dnsmasq.d';
+	return '';
+}
+
+function discover_self_macs() {
+	let macs = {};
+	for (let n in (lsdir('/sys/class/net') || [])) {
+		if (n == 'lo') continue;
+		let a = lc(trim(readfile(`/sys/class/net/${n}/address`) || ''));
+		if (a && a != '00:00:00:00:00:00') macs[a] = true;
+	}
+	for (let phy in (lsdir('/sys/class/ieee80211') || [])) {
+		let raw = lc(trim(readfile(`/sys/class/ieee80211/${phy}/macaddress`) || ''));
+		let m = match(raw, /^([0-9a-f]{2}):(.*)$/);
+		if (m) {
+			macs[raw] = true;
+			let b0 = hex(m[1]);
+			let new_b0 = b0 | 0x02;
+			if (new_b0 == b0) new_b0 = b0 ^ 0x06;
+			macs[sprintf('%02x:%s', new_b0, m[2])] = true;
+		}
+	}
+	return macs;
+}
+
+function discover_ap_ifaces() {
+	let ifs = [];
+	let seen = {};
+	let u = connect();
+	if (u) {
+		for (let o in (u.list() || [])) {
+			let m = match(o, /^hostapd\.(.+)$/);
+			if (m && !seen[m[1]]) {
+				seen[m[1]] = true;
+				push(ifs, m[1]);
+			}
+		}
+		u.disconnect();
+	}
+	return ifs;
+}
+
+function sanitize_cidrs(raw) {
+	let items = [];
+	if (type(raw) == 'array') items = raw;
+	else items = split(trim((raw || '') + ''), /[ \t\r\n,;]+/);
+	let out = [];
+	let seen = {};
+	for (let tok in items) {
+		let s = trim((tok || '') + '');
+		if (!s) continue;
+		let sp = split(s, '/');
+		if (length(sp) > 2) continue;
+		let m = match(sp[0], /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+		if (!m) continue;
+		let a = int(m[1]), b = int(m[2]), c = int(m[3]), d = int(m[4]);
+		let p = 32;
+		if (length(sp) == 2) {
+			if (!match(sp[1], /^[0-9]{1,2}$/)) continue;
+			p = int(sp[1]);
+		}
+		if (a > 255 || b > 255 || c > 255 || d > 255 || p < 8 || p > 32) continue;
+		let norm = (p == 32) ? `${a}.${b}.${c}.${d}` : `${a}.${b}.${c}.${d}/${p}`;
+		if (!seen[norm]) { seen[norm] = true; push(out, norm); }
+		if (length(out) >= 16) break;
+	}
+	return out;
+}
+
+function build_local_allow_v4(scope, lan_cidr, allow_cidrs) {
+	let list = [];
+	let seen = {};
+	let base = (scope == 'lan_only')
+		? [ lan_cidr, '224.0.0.0/4', '255.255.255.255' ]
+		: [ lan_cidr, '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '255.255.255.255' ];
+	for (let x in base) {
+		if (x && !seen[x]) { seen[x] = true; push(list, x); }
+	}
+	for (let x in sanitize_cidrs(allow_cidrs)) {
+		if (x && !seen[x]) { seen[x] = true; push(list, x); }
+	}
+	return join(', ', list);
+}
+
+function load_controls() {
+	let raw = readfile(CONTROLS_PATH);
+	if (!raw) return { devices: {}, dns_block: { categories: [], domains: [] }, global_www_block: { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] }, global_speed_limit: { enabled: false, mode: 'shared', scope: 'www_only', allow_cidrs: [], down_kbps: 0, up_kbps: 0, exempt_macs: [] } };
+	try {
+		let j = json(raw);
+		if (type(j) == 'object') {
+			j.devices ??= {};
+			j.dns_block ??= { categories: [], domains: [] };
+			j.global_www_block ??= { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] };
+			j.global_speed_limit ??= { enabled: false, mode: 'shared', scope: 'www_only', allow_cidrs: [], down_kbps: 0, up_kbps: 0, exempt_macs: [] };
+			return j;
+		}
+	} catch (e) {}
+	return { devices: {}, dns_block: { categories: [], domains: [] }, global_www_block: { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] }, global_speed_limit: { enabled: false, mode: 'shared', scope: 'www_only', allow_cidrs: [], down_kbps: 0, up_kbps: 0, exempt_macs: [] } };
+}
+
+function discover_known_macs(self_macs) {
+	let seen = {};
+	let arp = readfile('/proc/net/arp') || '';
+	for (let ln in split(arp, '\n')) {
+		let m = match(ln, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+([0-9a-fA-F:]{17})/);
+		if (m) {
+			let mc = normalize_mac_lc(m[1]);
+			if (mc && mc != '00:00:00:00:00:00' && !self_macs[mc]) seen[mc] = true;
+		}
+	}
+	let leases = readfile('/tmp/dhcp.leases') || '';
+	for (let ln in split(leases, '\n')) {
+		let parts = split(trim(ln), /[ \t]+/);
+		if (length(parts) >= 2) {
+			let mc = normalize_mac_lc(parts[1]);
+			if (mc && mc != '00:00:00:00:00:00' && !self_macs[mc]) seen[mc] = true;
+		}
+	}
+	return keys(seen);
+}
+
+function load_state() {
+	let raw = readfile(STATE_PATH);
+	if (!raw) return { sig: '', banned: {}, offload_paused: false, last_applied: 0, dns_sig: '' };
+	try {
+		let j = json(raw);
+		if (type(j) == 'object') return j;
+	} catch (e) {}
+	return { sig: '', banned: {}, offload_paused: false, last_applied: 0, dns_sig: '' };
+}
+
+function get_now_parts() {
+	let txt = trim(run_cmd('date "+%s %w %H %M %Y-%m-%d"'));
+	let p = split(txt, ' ');
+	if (length(p) < 5) return { epoch: 0, wday: 0, mins: 0, date: '' };
+	return {
+		epoch: int(p[0]),
+		wday: int(p[1]),
+		mins: int(p[2]) * 60 + int(p[3]),
+		date: p[4]
+	};
+}
+
+function parse_hhmm(s) {
+	let m = match(trim((s || '') + ''), /^(\d{1,2}):(\d{2})$/);
+	if (!m) return -1;
+	let hh = int(m[1]), mm = int(m[2]);
+	if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return -1;
+	return hh * 60 + mm;
+}
+
+function is_schedule_active(sched, now_p) {
+	if (!sched || !sched.enabled) return false;
+	let s_min = parse_hhmm(sched.start);
+	let e_min = parse_hhmm(sched.end);
+	if (s_min < 0 || e_min < 0 || s_min == e_min) return false;
+	let days = (type(sched.days) == 'array' && length(sched.days) > 0) ? sched.days : [0,1,2,3,4,5,6];
+	let day_ok = {};
+	for (let d in days) day_ok[int(d)] = true;
+	let w = now_p.wday;
+	let prev_w = (w + 6) % 7;
+	let m = now_p.mins;
+	if (s_min < e_min) return !!day_ok[w] && (m >= s_min && m < e_min);
+	return (m >= s_min && !!day_ok[w]) || (m < e_min && !!day_ok[prev_w]);
+}
+
+function read_nlbw_bytes_by_mac(period_mode, date_str) {
+	let res = {};
+	let cmds = [];
+	if (period_mode == 'daily' && date_str) {
+		push(cmds, `/usr/sbin/nlbw -c json -t ${sh_quote(date_str)} -g mac 2>/dev/null`);
+	}
+	push(cmds, '/usr/sbin/nlbw -c json -g mac 2>/dev/null');
+	let txt = '';
+	for (let cmd in cmds) {
+		let out = run_cmd(cmd);
+		if (out && index(out, '"columns"') >= 0) {
+			txt = out;
+			break;
+		}
+	}
+	if (!txt) return res;
+	try {
+		let j = json(txt);
+		let cols = j?.columns || [];
+		let ci = {};
+		for (let i = 0; i < length(cols); i++) ci[cols[i]] = i;
+		if (ci.mac == null || ci.rx_bytes == null || ci.tx_bytes == null) return res;
+		for (let row in (j?.data || [])) {
+			let mc = normalize_mac_lc(row[ci.mac]);
+			if (!mc) continue;
+			res[mc] = (res[mc] || 0) + int(row[ci.rx_bytes] || 0) + int(row[ci.tx_bytes] || 0);
+		}
+	} catch (e) {}
+	return res;
+}
+
+function evaluate_all(ctrl, now_p, self_macs, check_quota) {
+	let devs = ctrl?.devices || {};
+	let usage_daily = null;
+	let usage_total = null;
+	let eff = {};
+	let has_shaping = false;
+	let has_nft = false;
+	let sig_parts = [];
+
+	let macs = keys(devs);
+	sort(macs);
+	let boost = ctrl?.boost || null;
+	let boost_active = (boost && int(boost.until || 0) > now_p.epoch && now_p.epoch > 0);
+	let boost_mac = boost_active ? normalize_mac_lc(boost.mac || '') : '';
+	let boost_cap = boost_active ? int(boost.bg_down_kbps || 0) : 0;
+	if (boost_mac && !(boost_mac in macs)) push(macs, boost_mac);
+	for (let raw_m in macs) {
+		let m = normalize_mac_lc(raw_m);
+		if (!m || self_macs[m]) continue;
+		let d = devs[raw_m] || {};
+		let blocked = (d.blocked === true);
+		let net_dis = (d.internet_disabled === true);
+		let pause_until = int(d.pause_until || 0);
+		let paused = (pause_until > now_p.epoch && now_p.epoch > 0);
+		let allow_until = int(d.allow_until || 0);
+		let bonus_active = (allow_until > now_p.epoch && now_p.epoch > 0);
+		let sched_on = bonus_active ? false : is_schedule_active(d.schedule, now_p);
+		let quota_mb = int(d.quota_mb || 0);
+		let quota_exceeded = (d.quota_exceeded === true);
+		if (check_quota && quota_mb > 0) {
+			let qp = (d.quota_period == 'total') ? 'total' : 'daily';
+			let used_bytes = 0;
+			if (qp == 'daily') {
+				if (usage_daily == null) usage_daily = read_nlbw_bytes_by_mac('daily', now_p.date);
+				used_bytes = usage_daily[m] || 0;
+			} else {
+				if (usage_total == null) usage_total = read_nlbw_bytes_by_mac('total', now_p.date);
+				used_bytes = usage_total[m] || 0;
+			}
+			quota_exceeded = (used_bytes >= (quota_mb * 1048576));
+		}
+		let quota_paused = (!bonus_active && quota_mb > 0 && quota_exceeded && (d.quota_action || 'pause') == 'pause');
+		let internet_off = (net_dis || paused || sched_on || quota_paused);
+		let lan_isolated = (d.lan_isolated === true);
+		let force_dns = (d.force_dns === true);
+		let block_quic = (d.block_quic === true);
+		let block_p2p = (d.block_p2p === true);
+		let web_only = (d.web_only === true);
+		let bports = sanitize_ports(d.blocked_ports || '');
+		let down_kbps = int(d.down_kbps || 0);
+		let up_kbps = int(d.up_kbps || 0);
+		let prio = (d.priority in ['high', 'low']) ? d.priority : 'normal';
+		if (boost_active) {
+			if (m == boost_mac) prio = 'high';
+			else if (boost_cap > 0 && (down_kbps == 0 || boost_cap < down_kbps)) down_kbps = boost_cap;
+		}
+
+		let dev_nft = (blocked || internet_off || lan_isolated || force_dns || block_quic || block_p2p || web_only || length(bports) > 0);
+		if (dev_nft) has_nft = true;
+		if (!blocked && (down_kbps > 0 || up_kbps > 0 || prio != 'normal')) has_shaping = true;
+
+		eff[m] = {
+			blocked: blocked,
+			internet_disabled: net_dis,
+			paused: paused,
+			pause_until: paused ? pause_until : 0,
+			sched_blocked: sched_on,
+			quota_mb: quota_mb,
+			quota_exceeded: quota_exceeded,
+			quota_paused: quota_paused,
+			internet_off: internet_off,
+			lan_isolated: lan_isolated,
+			force_dns: force_dns,
+			block_quic: block_quic,
+			block_p2p: block_p2p,
+			web_only: web_only,
+			blocked_ports: bports,
+			down_kbps: down_kbps > 0 ? down_kbps : 0,
+			up_kbps: up_kbps > 0 ? up_kbps : 0,
+			priority: prio
+		};
+		if (dev_nft || down_kbps > 0 || up_kbps > 0 || prio != 'normal') {
+			push(sig_parts, sprintf('%s:%d:%d:%d:%d:%d:%d:%d:%s:%d:%d:%s',
+				m, blocked?1:0, internet_off?1:0, lan_isolated?1:0, force_dns?1:0,
+				block_quic?1:0, block_p2p?1:0, web_only?1:0, join(',', bports),
+				down_kbps, up_kbps, prio));
+		}
+	}
+	let gwb_raw = ctrl?.global_www_block || {};
+	let gwb_enabled = (gwb_raw.enabled === true);
+	let gwb_scope = (gwb_raw.scope == 'lan_only') ? 'lan_only' : 'intranet';
+	let gwb_cidrs = sanitize_cidrs(gwb_raw.allow_cidrs || []);
+	sort(gwb_cidrs);
+	let gwb_exempt_map = {};
+	for (let em in (type(gwb_raw.exempt_macs) == 'array' ? gwb_raw.exempt_macs : [])) {
+		let nm = normalize_mac_lc(em);
+		if (nm && !self_macs[nm]) gwb_exempt_map[nm] = true;
+	}
+	let gwb_exempt = keys(gwb_exempt_map);
+	sort(gwb_exempt);
+	if (gwb_enabled) has_nft = true;
+	push(sig_parts, sprintf('GWB:%d:%s:%s:%s', gwb_enabled?1:0, gwb_scope, join(',', gwb_cidrs), join(',', gwb_exempt)));
+
+	let gsl_raw = ctrl?.global_speed_limit || {};
+	let gsl_enabled = (gsl_raw.enabled === true);
+	let gsl_mode = (gsl_raw.mode == 'per_device') ? 'per_device' : 'shared';
+	let gsl_scope = (gsl_raw.scope == 'all_traffic') ? 'all_traffic' : 'www_only';
+	let gsl_cidrs = sanitize_cidrs(gsl_raw.allow_cidrs || []);
+	sort(gsl_cidrs);
+	let gsl_down = int(gsl_raw.down_kbps || 0); if (gsl_down < 0) gsl_down = 0; if (gsl_down > 1000000) gsl_down = 1000000;
+	let gsl_up = int(gsl_raw.up_kbps || 0); if (gsl_up < 0) gsl_up = 0; if (gsl_up > 1000000) gsl_up = 1000000;
+	if (gsl_down == 0 && gsl_up == 0) gsl_enabled = false;
+	let gsl_exempt_map = {};
+	for (let em in (type(gsl_raw.exempt_macs) == 'array' ? gsl_raw.exempt_macs : [])) {
+		let nm = normalize_mac_lc(em);
+		if (nm && !self_macs[nm]) gsl_exempt_map[nm] = true;
+	}
+	let gsl_exempt = keys(gsl_exempt_map);
+	sort(gsl_exempt);
+	if (gsl_enabled) {
+		has_shaping = true;
+		if (gsl_mode == 'per_device') {
+			let known = discover_known_macs(self_macs);
+			for (let km in known) {
+				if (gsl_exempt_map[km]) continue;
+				if (!eff[km]) {
+					eff[km] = {
+						blocked: false, internet_disabled: false, paused: false, pause_until: 0,
+						sched_blocked: false, quota_mb: 0, quota_exceeded: false, quota_paused: false,
+						internet_off: false, lan_isolated: false, force_dns: false, block_quic: false,
+						block_p2p: false, web_only: false, blocked_ports: [],
+						down_kbps: gsl_down, up_kbps: gsl_up, priority: 'normal'
+					};
+				} else if (!eff[km].blocked) {
+					if (gsl_down > 0) eff[km].down_kbps = (eff[km].down_kbps > 0 && eff[km].down_kbps < gsl_down) ? eff[km].down_kbps : gsl_down;
+					if (gsl_up > 0) eff[km].up_kbps = (eff[km].up_kbps > 0 && eff[km].up_kbps < gsl_up) ? eff[km].up_kbps : gsl_up;
+				}
+			}
+			for (let ek in keys(eff)) {
+				if (gsl_exempt_map[ek] || eff[ek].blocked) continue;
+				if (gsl_down > 0) eff[ek].down_kbps = (eff[ek].down_kbps > 0 && eff[ek].down_kbps < gsl_down) ? eff[ek].down_kbps : gsl_down;
+				if (gsl_up > 0) eff[ek].up_kbps = (eff[ek].up_kbps > 0 && eff[ek].up_kbps < gsl_up) ? eff[ek].up_kbps : gsl_up;
+			}
+		}
+	}
+	push(sig_parts, sprintf('GSL:%d:%s:%s:%s:%d:%d:%s', gsl_enabled?1:0, gsl_mode, gsl_scope, join(',', gsl_cidrs), gsl_down, gsl_up, join(',', gsl_exempt)));
+	if (gsl_enabled && gsl_mode == 'per_device') {
+		let klist = keys(eff);
+		sort(klist);
+		push(sig_parts, 'PDM:' + join(',', klist));
+	}
+
+	return {
+		eff: eff,
+		has_nft: has_nft,
+		has_shaping: has_shaping,
+		global_www_block: {
+			enabled: gwb_enabled,
+			scope: gwb_scope,
+			allow_cidrs: gwb_cidrs,
+			exempt_macs: gwb_exempt
+		},
+		global_speed_limit: {
+			enabled: gsl_enabled,
+			mode: gsl_mode,
+			scope: gsl_scope,
+			allow_cidrs: gsl_cidrs,
+			down_kbps: gsl_down,
+			up_kbps: gsl_up,
+			exempt_macs: gsl_exempt
+		},
+		sig: join('|', sig_parts)
+	};
+}
+
+function hostapd_kick(mac, ban_ms) {
+	let ap_ifs = discover_ap_ifaces();
+	if (!length(ap_ifs)) return 0;
+	let u = connect();
+	if (!u) return 0;
+	let kicked = 0;
+	for (let ifn in ap_ifs) {
+		try {
+			u.call(`hostapd.${ifn}`, 'del_client', {
+				addr: mac, reason: 5, deauth: true, deauth_now: true, ban_time: int(ban_ms || 0)
+			});
+			kicked++;
+		} catch (e) {}
+	}
+	u.disconnect();
+	return kicked;
+}
+
+function hostapd_unban(mac) {
+	let ap_ifs = discover_ap_ifaces();
+	if (!length(ap_ifs)) return;
+	let u = connect();
+	if (!u) return;
+	for (let ifn in ap_ifs) {
+		try {
+			u.call(`hostapd.${ifn}`, 'del_client', { addr: mac, ban_only: true, ban_time: 1 });
+		} catch (e) {}
+	}
+	u.disconnect();
+}
+
+function manage_flow_offload(need_disable, ctx) {
+	ctx.load('firewall');
+	let fw_def = null;
+	ctx.foreach('firewall', 'defaults', s => { fw_def ??= s['.name']; });
+	if (!fw_def) return false;
+
+	let cur_sw = first_str(ctx.get('firewall', fw_def, 'flow_offloading')) || '0';
+	let cur_hw = first_str(ctx.get('firewall', fw_def, 'flow_offloading_hw')) || '0';
+	let saved = null;
+	let sraw = readfile(OFFLOAD_SAVED_PATH);
+	if (sraw) { try { saved = json(sraw); } catch (e) {} }
+
+	if (need_disable) {
+		if (!saved) writefile(OFFLOAD_SAVED_PATH, sprintf('%J', { sw: cur_sw, hw: cur_hw }));
+		if (cur_sw != '0' || cur_hw != '0') {
+			ctx.set('firewall', fw_def, 'flow_offloading', '0');
+			ctx.set('firewall', fw_def, 'flow_offloading_hw', '0');
+			ctx.commit('firewall');
+			system('fw4 reload >/dev/null 2>&1 || true');
+		}
+		return true;
+	} else {
+		if (saved) {
+			let want_sw = saved.sw || '0';
+			let want_hw = saved.hw || '0';
+			unlink(OFFLOAD_SAVED_PATH);
+			if (cur_sw != want_sw || cur_hw != want_hw) {
+				ctx.set('firewall', fw_def, 'flow_offloading', want_sw);
+				ctx.set('firewall', fw_def, 'flow_offloading_hw', want_hw);
+				ctx.commit('firewall');
+				system('fw4 reload >/dev/null 2>&1 || true');
+			}
+		}
+		return false;
+	}
+}
+
+function apply_nft_bridge(eval_res, lan_cidr, lan_ip) {
+	system(`nft delete table bridge ${NFT_BRIDGE_TABLE} >/dev/null 2>&1 || true`);
+	if (!eval_res.has_nft) return;
+
+	let gwb = eval_res.global_www_block || { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] };
+	let allow_v4_str = build_local_allow_v4(gwb.scope, lan_cidr, gwb.allow_cidrs);
+	let allow_v6_str = 'fe80::/10, ff00::/8, fd00::/8';
+
+	let lines = [];
+	push(lines, `table bridge ${NFT_BRIDGE_TABLE} {`);
+	push(lines, '  chain pre {');
+	push(lines, '    type filter hook prerouting priority -200; policy accept;');
+
+	let macs = keys(eval_res.eff);
+	sort(macs);
+	for (let m in macs) {
+		let e = eval_res.eff[m];
+		if (e.blocked) {
+			push(lines, `    ether saddr ${m} counter drop`);
+			push(lines, `    ether daddr ${m} counter drop`);
+			continue;
+		}
+		if (e.internet_off) {
+			push(lines, `    ether saddr ${m} ip daddr != { ${allow_v4_str} } counter drop`);
+			push(lines, `    ether daddr ${m} ip saddr != { ${allow_v4_str} } counter drop`);
+			push(lines, `    ether saddr ${m} ip6 daddr != { ${allow_v6_str} } counter drop`);
+			push(lines, `    ether daddr ${m} ip6 saddr != { ${allow_v6_str} } counter drop`);
+		}
+		if (e.lan_isolated && lan_ip) {
+			push(lines, `    ether saddr ${m} ip daddr ${lan_cidr} ip daddr != ${lan_ip} counter drop`);
+		}
+		if (e.force_dns) {
+			push(lines, `    ether saddr ${m} tcp dport 853 counter drop`);
+			push(lines, `    ether saddr ${m} udp dport 853 counter drop`);
+			if (lan_ip) {
+				push(lines, `    ether saddr ${m} udp dport 53 ip daddr != ${lan_ip} counter drop`);
+				push(lines, `    ether saddr ${m} tcp dport 53 ip daddr != ${lan_ip} counter drop`);
+			}
+		}
+		if (e.block_quic) {
+			push(lines, `    ether saddr ${m} udp dport 443 counter drop`);
+		}
+		if (e.block_p2p) {
+			push(lines, `    ether saddr ${m} tcp dport { 6881-6999, 51413, 4662 } counter drop`);
+			push(lines, `    ether saddr ${m} udp dport { 6881-6999, 51413, 4672 } counter drop`);
+		}
+		if (e.web_only) {
+			push(lines, `    ether saddr ${m} tcp dport != { 53, 80, 443 } ip daddr != ${lan_cidr} counter drop`);
+			push(lines, `    ether saddr ${m} udp dport != { 53, 67, 68, 123, 443 } ip daddr != ${lan_cidr} counter drop`);
+		}
+		if (length(e.blocked_ports) > 0) {
+			let ps = join(', ', e.blocked_ports);
+			push(lines, `    ether saddr ${m} tcp dport { ${ps} } counter drop`);
+			push(lines, `    ether saddr ${m} udp dport { ${ps} } counter drop`);
+		}
+	}
+	if (gwb.enabled) {
+		push(lines, '    jump global_www');
+	}
+	push(lines, '  }');
+	if (gwb.enabled) {
+		push(lines, '  chain global_www {');
+		if (length(gwb.exempt_macs) > 0) {
+			let ex_str = join(', ', gwb.exempt_macs);
+			push(lines, `    ether saddr { ${ex_str} } return`);
+			push(lines, `    ether daddr { ${ex_str} } return`);
+		}
+		push(lines, `    ip daddr != { ${allow_v4_str} } counter drop`);
+		push(lines, `    ip saddr != { ${allow_v4_str} } counter drop`);
+		push(lines, `    ip6 daddr != { ${allow_v6_str} } counter drop`);
+		push(lines, `    ip6 saddr != { ${allow_v6_str} } counter drop`);
+		push(lines, '  }');
+	}
+	push(lines, '}');
+
+	let tmp_nft = '/var/run/g2425g_ctrl.nft';
+	writefile(tmp_nft, join('\n', lines) + '\n');
+	system(`nft -f ${tmp_nft} >/dev/null 2>&1 || logger -t g2425g-ctrl "nft apply failed"`);
+	unlink(tmp_nft);
+}
+
+function apply_dns_block(ctrl, prev_dns_sig) {
+	let db = ctrl?.dns_block || {};
+	let cats = (type(db.categories) == 'array') ? db.categories : [];
+	let doms = (type(db.domains) == 'array') ? db.domains : [];
+	let allows = (type(db.allow_domains) == 'array') ? db.allow_domains : [];
+	let safesearch = (db.safesearch === true);
+	let allow_set = {};
+	let allow_list = [];
+	for (let ra in allows) {
+		let a = sanitize_domain(ra);
+		if (a && !allow_set[a]) { allow_set[a] = true; push(allow_list, a); }
+	}
+	sort(allow_list);
+	let set_dom = {};
+	for (let c in cats) {
+		if (DNS_CATEGORIES[c]) {
+			for (let d in DNS_CATEGORIES[c]) {
+				if (!allow_set[d]) set_dom[d] = true;
+			}
+		}
+	}
+	for (let rd in doms) {
+		let d = sanitize_domain(rd);
+		if (d && !allow_set[d]) set_dom[d] = true;
+	}
+	let all_doms = keys(set_dom);
+	sort(all_doms);
+	let sig = `${join(',', all_doms)}|allow=${join(',', allow_list)}|ss=${safesearch ? 1 : 0}`;
+	if (sig == prev_dns_sig) return sig;
+
+	let confdir = discover_dnsmasq_confdir();
+	if (!confdir) return sig;
+	let out_file = `${confdir}/99-g2425g-dnsblock.conf`;
+	let ss_file = `${confdir}/98-g2425g-safesearch.conf`;
+	let allow_file = `${confdir}/97-g2425g-dnsallow.conf`;
+
+	if (!length(all_doms)) {
+		if (access(out_file)) unlink(out_file);
+	} else {
+		let lines = [ '# Managed by g2425g-controls (router-wide DNS blocklist)' ];
+		for (let d in all_doms) {
+			push(lines, `address=/${d}/0.0.0.0`);
+			push(lines, `address=/${d}/::`);
+		}
+		writefile(out_file, join('\n', lines) + '\n');
+	}
+	if (!length(allow_list)) {
+		if (access(allow_file)) unlink(allow_file);
+	} else {
+		let al = [ '# Managed by g2425g-controls (DNS allowlist)' ];
+		for (let a in allow_list) push(al, `server=/${a}/#`);
+		writefile(allow_file, join('\n', al) + '\n');
+	}
+	if (safesearch) {
+		writefile(ss_file, join('\n', [
+			'# Managed by g2425g-controls (SafeSearch)',
+			'cname=www.google.com,forcesafesearch.google.com',
+			'cname=www.bing.com,strict.bing.com',
+			'cname=duckduckgo.com,safe.duckduckgo.com',
+			'cname=www.duckduckgo.com,safe.duckduckgo.com'
+		]) + '\n');
+	} else if (access(ss_file)) {
+		unlink(ss_file);
+	}
+	system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true');
+	return sig;
+}
+
+function read_drop_counters() {
+	let out = {};
+	let txt = run_cmd(`nft list table bridge ${NFT_BRIDGE_TABLE} 2>/dev/null`);
+	if (!txt) return out;
+	for (let ln in split(txt, '\n')) {
+		let mm = match(ln, /ether[ \t]+(saddr|daddr)[ \t]+([0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2})/);
+		let mc = match(ln, /counter packets[ \t]+([0-9]+)[ \t]+bytes[ \t]+([0-9]+)/);
+		if (mm && mc) {
+			let mac = lc(mm[2]);
+			if (!out[mac]) out[mac] = { pkts: 0, bytes: 0 };
+			out[mac].pkts += int(mc[1]);
+			out[mac].bytes += int(mc[2]);
+		}
+	}
+	return out;
+}
+
+function clear_tc(lan_br) {
+	system(`tc qdisc del dev ${sh_quote(lan_br)} root >/dev/null 2>&1 || true`);
+	system(`tc qdisc del dev ${sh_quote(lan_br)} ingress >/dev/null 2>&1 || true`);
+	system(`tc qdisc del dev ${IFB_DEV} root >/dev/null 2>&1 || true`);
+	if (access(`/sys/class/net/${IFB_DEV}`)) system(`ip link del ${IFB_DEV} >/dev/null 2>&1 || true`);
+}
+
+function apply_tc(eval_res, lan_br, lan_ip, lan_cidr) {
+	clear_tc(lan_br);
+	if (!eval_res.has_shaping) return;
+
+	let gsl = eval_res.global_speed_limit || { enabled: false, mode: 'shared', scope: 'www_only', allow_cidrs: [], down_kbps: 0, up_kbps: 0, exempt_macs: [] };
+	let gsl_ex = {};
+	for (let em in (gsl.exempt_macs || [])) gsl_ex[em] = true;
+	let shared_down = (gsl.enabled && gsl.mode == 'shared' && gsl.down_kbps > 0) ? gsl.down_kbps : 0;
+	let shared_up = (gsl.enabled && gsl.mode == 'shared' && gsl.up_kbps > 0) ? gsl.up_kbps : 0;
+	let bypass_intranet = (gsl.scope != 'all_traffic');
+
+	let bypass_v4 = [];
+	let seen_v4 = {};
+	let add_v4 = function(c) { if (c && !seen_v4[c]) { seen_v4[c] = true; push(bypass_v4, c); } };
+	if (lan_ip) add_v4(`${lan_ip}/32`);
+	if (bypass_intranet) {
+		add_v4('10.0.0.0/8');
+		add_v4('172.16.0.0/12');
+		add_v4('192.168.0.0/16');
+		add_v4('169.254.0.0/16');
+		add_v4('224.0.0.0/4');
+		if (lan_cidr) add_v4(lan_cidr);
+	}
+	for (let xc in sanitize_cidrs(gsl.allow_cidrs || [])) {
+		add_v4(index(xc, '/') >= 0 ? xc : `${xc}/32`);
+	}
+	let bypass_v6 = bypass_intranet ? [ 'fe80::/10', 'fc00::/7', 'ff00::/8' ] : [];
+
+	let q_opt = function(rate_k) { return (rate_k > 0 && rate_k < 1200) ? ' quantum 1514' : ''; };
+	let calc_r2q = function(cap_k) {
+		if (cap_k <= 0) return 100;
+		if (cap_k <= 512) return 1;
+		if (cap_k <= 2000) return 5;
+		if (cap_k <= 10000) return 10;
+		return 100;
+	};
+	let add_tree = function(cmds, dev, cap_k, ip_dir) {
+		let r2q = calc_r2q(cap_k);
+		push(cmds, `tc qdisc add dev ${dev} root handle 1: htb default 10 r2q ${r2q}`);
+		// Class 1:2 = full-speed bypass lane (this router + intranet servers when scope=www_only + extra CIDRs + speed-exempt devices)
+		push(cmds, `tc class add dev ${dev} parent 1: classid 1:2 htb rate 1000mbit ceil 1000mbit`);
+		push(cmds, `tc qdisc add dev ${dev} parent 1:2 handle 2: fq_codel`);
+		for (let c4 in bypass_v4) {
+			push(cmds, `tc filter add dev ${dev} protocol ip parent 1:0 prio 1 u32 match ip ${ip_dir} ${c4} flowid 1:2`);
+		}
+		for (let c6 in bypass_v6) {
+			push(cmds, `tc filter add dev ${dev} protocol ipv6 parent 1:0 prio 2 u32 match ip6 ${ip_dir} ${c6} flowid 1:2`);
+		}
+		if (cap_k > 0) {
+			let r_hi = int(cap_k * 0.5); if (r_hi < 32) r_hi = 32; if (r_hi > cap_k) r_hi = cap_k;
+			let r_mid = int(cap_k * 0.35); if (r_mid < 32) r_mid = 32; if (r_mid > cap_k) r_mid = cap_k;
+			let r_lo = int(cap_k * 0.15); if (r_lo < 16) r_lo = 16; if (r_lo > cap_k) r_lo = cap_k;
+			push(cmds, `tc class add dev ${dev} parent 1: classid 1:1 htb rate ${cap_k}kbit ceil ${cap_k}kbit${q_opt(cap_k)}`);
+			push(cmds, `tc class add dev ${dev} parent 1:1 classid 1:5 htb rate ${r_hi}kbit ceil ${cap_k}kbit prio 0${q_opt(r_hi)}`);
+			push(cmds, `tc class add dev ${dev} parent 1:1 classid 1:10 htb rate ${r_mid}kbit ceil ${cap_k}kbit prio 1${q_opt(r_mid)}`);
+			push(cmds, `tc class add dev ${dev} parent 1:1 classid 1:20 htb rate ${r_lo}kbit ceil ${cap_k}kbit prio 2${q_opt(r_lo)}`);
+		} else {
+			push(cmds, `tc class add dev ${dev} parent 1: classid 1:1 htb rate 1000mbit ceil 1000mbit`);
+			push(cmds, `tc class add dev ${dev} parent 1:1 classid 1:5 htb rate 100mbit ceil 1000mbit prio 0`);
+			push(cmds, `tc class add dev ${dev} parent 1:1 classid 1:10 htb rate 50mbit ceil 1000mbit prio 1`);
+			push(cmds, `tc class add dev ${dev} parent 1:1 classid 1:20 htb rate 10mbit ceil 1000mbit prio 2`);
+		}
+		push(cmds, `tc qdisc add dev ${dev} parent 1:5 handle 5: fq_codel`);
+		push(cmds, `tc qdisc add dev ${dev} parent 1:10 handle 10: fq_codel`);
+		push(cmds, `tc qdisc add dev ${dev} parent 1:20 handle 20: fq_codel`);
+	};
+
+	let cmds = [];
+	push(cmds, `ip link add ${IFB_DEV} type ifb 2>/dev/null || true`);
+	push(cmds, `ip link set ${IFB_DEV} up`);
+	push(cmds, `tc qdisc add dev ${sh_quote(lan_br)} ingress`);
+	push(cmds, `tc filter add dev ${sh_quote(lan_br)} parent ffff: protocol all prio 1 u32 match u32 0 0 action mirred egress redirect dev ${IFB_DEV}`);
+
+	add_tree(cmds, sh_quote(lan_br), shared_down, 'src');
+	add_tree(cmds, IFB_DEV, shared_up, 'dst');
+
+	let cid = 0x100;
+	let handled_ex_dl = {};
+	let handled_ex_ul = {};
+	let macs = keys(eval_res.eff);
+	sort(macs);
+	for (let m in macs) {
+		let e = eval_res.eff[m];
+		if (e.blocked) continue;
+		let is_ex = !!gsl_ex[m];
+		let pnum = (e.priority == 'high') ? 0 : ((e.priority == 'low') ? 2 : 1);
+		let pclass = (e.priority == 'high') ? '1:5' : ((e.priority == 'low') ? '1:20' : '1:10');
+
+		if (e.down_kbps > 0) {
+			let parent_dl = (shared_down > 0 && is_ex) ? '1:2' : '1:1';
+			let eff_d = (shared_down > 0 && !is_ex && e.down_kbps > shared_down) ? shared_down : e.down_kbps;
+			let dhex = sprintf('%x', cid++);
+			push(cmds, `tc class add dev ${sh_quote(lan_br)} parent ${parent_dl} classid 1:${dhex} htb rate ${eff_d}kbit ceil ${eff_d}kbit prio ${pnum}${q_opt(eff_d)}`);
+			push(cmds, `tc qdisc add dev ${sh_quote(lan_br)} parent 1:${dhex} handle ${dhex}: fq_codel`);
+			push(cmds, `tc filter add dev ${sh_quote(lan_br)} protocol all parent 1:0 prio ${is_ex ? 3 : 4} u32 match ether dst ${m} flowid 1:${dhex}`);
+			if (is_ex) handled_ex_dl[m] = true;
+		} else if (shared_down > 0 && is_ex) {
+			push(cmds, `tc filter add dev ${sh_quote(lan_br)} protocol all parent 1:0 prio 3 u32 match ether dst ${m} flowid 1:2`);
+			handled_ex_dl[m] = true;
+		} else if (e.priority != 'normal') {
+			push(cmds, `tc filter add dev ${sh_quote(lan_br)} protocol all parent 1:0 prio 4 u32 match ether dst ${m} flowid ${pclass}`);
+		}
+
+		if (e.up_kbps > 0) {
+			let parent_ul = (shared_up > 0 && is_ex) ? '1:2' : '1:1';
+			let eff_u = (shared_up > 0 && !is_ex && e.up_kbps > shared_up) ? shared_up : e.up_kbps;
+			let uhex = sprintf('%x', cid++);
+			push(cmds, `tc class add dev ${IFB_DEV} parent ${parent_ul} classid 1:${uhex} htb rate ${eff_u}kbit ceil ${eff_u}kbit prio ${pnum}${q_opt(eff_u)}`);
+			push(cmds, `tc qdisc add dev ${IFB_DEV} parent 1:${uhex} handle ${uhex}: fq_codel`);
+			push(cmds, `tc filter add dev ${IFB_DEV} protocol all parent 1:0 prio ${is_ex ? 3 : 4} u32 match ether src ${m} flowid 1:${uhex}`);
+			if (is_ex) handled_ex_ul[m] = true;
+		} else if (shared_up > 0 && is_ex) {
+			push(cmds, `tc filter add dev ${IFB_DEV} protocol all parent 1:0 prio 3 u32 match ether src ${m} flowid 1:2`);
+			handled_ex_ul[m] = true;
+		} else if (e.priority != 'normal') {
+			push(cmds, `tc filter add dev ${IFB_DEV} protocol all parent 1:0 prio 4 u32 match ether src ${m} flowid ${pclass}`);
+		}
+	}
+
+	// Ensure exempt MACs not present in eval_res.eff still bypass shared global cap
+	for (let em in (gsl.exempt_macs || [])) {
+		if (shared_down > 0 && !handled_ex_dl[em]) {
+			push(cmds, `tc filter add dev ${sh_quote(lan_br)} protocol all parent 1:0 prio 3 u32 match ether dst ${em} flowid 1:2`);
+		}
+		if (shared_up > 0 && !handled_ex_ul[em]) {
+			push(cmds, `tc filter add dev ${IFB_DEV} protocol all parent 1:0 prio 3 u32 match ether src ${em} flowid 1:2`);
+		}
+	}
+
+	let tmp_tc = '/var/run/g2425g_ctrl_tc.sh';
+	writefile(tmp_tc, '#!/bin/sh\n' + join('\n', cmds) + '\n');
+	system(`sh ${tmp_tc} >/dev/null 2>&1 || logger -t g2425g-ctrl "tc apply failed"`);
+	unlink(tmp_tc);
+}
+
+function send_wol(mac_raw) {
+	let mac = normalize_mac_lc(mac_raw);
+	if (!mac) return { ok: false, error: 'Invalid MAC address' };
+	let octs = split(mac, ':');
+	let pkt = '\xff\xff\xff\xff\xff\xff';
+	let mac_b = '';
+	for (let h in octs) mac_b += chr(hex(h));
+	for (let i = 0; i < 16; i++) pkt += mac_b;
+
+	const ctx = cursor();
+	ctx.load('network');
+	let lan_br = discover_lan_br(ctx);
+	let bcast = discover_lan_bcast(lan_br);
+	let sent = 0;
+	for (let dst in [ bcast, '255.255.255.255' ]) {
+		try {
+			let s = socket.create(socket.AF_INET, socket.SOCK_DGRAM);
+			if (s) {
+				s.setopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1);
+				let n = s.send(pkt, 0, { address: dst, port: 9 });
+				s.close();
+				if (n && n > 0) sent++;
+			}
+		} catch (e) {}
+	}
+	return { ok: sent > 0, mac: uc(mac), broadcast: bcast, sent: sent };
+}
+
+function ensure_cron() {
+	let cron_file = '/etc/crontabs/root';
+	let line = '* * * * * /usr/libexec/g2425g-controls cron';
+	let cur = readfile(cron_file) || '';
+	if (index(cur, '/usr/libexec/g2425g-controls cron') >= 0) return;
+	let out = (length(cur) > 0 && substr(cur, length(cur) - 1) != '\n') ? (cur + '\n') : cur;
+	out += line + '\n';
+	writefile(cron_file, out);
+	system('/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true');
+}
+
+function cmd_apply(force, check_quota) {
+	const ctx = cursor();
+	ctx.load('network');
+	let lan_br = discover_lan_br(ctx);
+	let lan_cidr = discover_lan_cidr(ctx, lan_br);
+	let lan_ip = discover_lan_ipv4(ctx, lan_br);
+	let self_macs = discover_self_macs();
+	let now_p = get_now_parts();
+	let ctrl = load_controls();
+	let prev = load_state();
+	let eval_res = evaluate_all(ctrl, now_p, self_macs, check_quota);
+
+	if (check_quota) {
+		let dirty = false;
+		for (let raw_m in keys(ctrl.devices || {})) {
+			let m = normalize_mac_lc(raw_m);
+			if (!m || !eval_res.eff[m]) continue;
+			let cur_q = (ctrl.devices[raw_m].quota_exceeded === true);
+			let new_q = (eval_res.eff[m].quota_exceeded === true);
+			if (cur_q != new_q) {
+				ctrl.devices[raw_m].quota_exceeded = new_q;
+				dirty = true;
+			}
+		}
+		if (dirty) writefile(CONTROLS_PATH, sprintf('%J\n', ctrl));
+	}
+
+	let dns_sig = apply_dns_block(ctrl, force ? '__FORCE__' : (prev.dns_sig || ''));
+	let full_sig = `${lan_br}|${lan_cidr}|${lan_ip}|${eval_res.sig}`;
+	if (!force && prev.sig == full_sig) {
+		if (dns_sig != (prev.dns_sig || '')) {
+			prev.dns_sig = dns_sig;
+			writefile(STATE_PATH, sprintf('%J\n', prev));
+		}
+		return { ok: true, changed: false, sig: full_sig };
+	}
+
+	ensure_cron();
+	let offload_paused = manage_flow_offload(eval_res.has_shaping, ctx);
+	apply_nft_bridge(eval_res, lan_cidr, lan_ip);
+	apply_tc(eval_res, lan_br, lan_ip, lan_cidr);
+
+	let new_banned = {};
+	for (let m in keys(eval_res.eff)) {
+		if (eval_res.eff[m].blocked) {
+			new_banned[m] = true;
+			hostapd_kick(m, 86400000);
+		}
+	}
+	for (let old_m in keys(prev.banned || {})) {
+		if (!new_banned[old_m]) hostapd_unban(old_m);
+	}
+
+	writefile(STATE_PATH, sprintf('%J\n', {
+		sig: full_sig,
+		dns_sig: dns_sig,
+		banned: new_banned,
+		has_nft: eval_res.has_nft,
+		has_shaping: eval_res.has_shaping,
+		global_www_block: eval_res.global_www_block,
+		global_speed_limit: eval_res.global_speed_limit,
+		offload_paused: offload_paused,
+		lan_br: lan_br,
+		lan_cidr: lan_cidr,
+		last_applied: now_p.epoch
+	}));
+
+	return {
+		ok: true,
+		changed: true,
+		has_nft: eval_res.has_nft,
+		has_shaping: eval_res.has_shaping,
+		global_www_block: eval_res.global_www_block,
+		global_speed_limit: eval_res.global_speed_limit,
+		offload_paused: offload_paused,
+		dns_blocked_count: dns_sig ? length(split(dns_sig, ',')) : 0,
+		last_applied: now_p.epoch
+	};
+}
+
+function cmd_clear() {
+	const ctx = cursor();
+	ctx.load('network');
+	let lan_br = discover_lan_br(ctx);
+	let prev = load_state();
+	system(`nft delete table bridge ${NFT_BRIDGE_TABLE} >/dev/null 2>&1 || true`);
+	clear_tc(lan_br);
+	manage_flow_offload(false, ctx);
+	let confdir = discover_dnsmasq_confdir();
+	if (confdir) {
+		let changed = false;
+		for (let fn in [ '99-g2425g-dnsblock.conf', '98-g2425g-safesearch.conf', '97-g2425g-dnsallow.conf' ]) {
+			if (access(`${confdir}/${fn}`)) {
+				unlink(`${confdir}/${fn}`);
+				changed = true;
+			}
+		}
+		if (changed) system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true');
+	}
+	for (let m in keys(prev.banned || {})) hostapd_unban(m);
+	unlink(STATE_PATH);
+	return { ok: true, cleared: true };
+}
+
+let action = ARGV[0] || 'apply';
+if (action == 'apply') {
+	print(sprintf('%J\n', cmd_apply(true, true)));
+} else if (action == 'cron') {
+	let ctrl = load_controls();
+	let has_time_rules = !!(ctrl.boost && int(ctrl.boost.until || 0) > 0);
+	for (let k in keys(ctrl.devices || {})) {
+		let d = ctrl.devices[k] || {};
+		if (int(d.pause_until || 0) > 0 || int(d.allow_until || 0) > 0 || d.schedule?.enabled || int(d.quota_mb || 0) > 0) {
+			has_time_rules = true;
+			break;
+		}
+	}
+	if (has_time_rules || access(STATE_PATH)) print(sprintf('%J\n', cmd_apply(false, true)));
+	else print('{"ok":true,"changed":false,"idle":true}\n');
+} else if (action == 'kick') {
+	let mac = normalize_mac_lc(ARGV[1] || '');
+	if (!mac) { print('{"ok":false,"error":"Invalid MAC"}\n'); exit(1); }
+	if (discover_self_macs()[mac]) { print('{"ok":false,"error":"Refusing to kick router own interface"}\n'); exit(1); }
+	print(sprintf('%J\n', { ok: true, mac: uc(mac), aps_notified: hostapd_kick(mac, 10000) }));
+} else if (action == 'wol') {
+	print(sprintf('%J\n', send_wol(ARGV[1] || '')));
+} else if (action == 'drops') {
+	print(sprintf('%J\n', read_drop_counters()));
+} else if (action == 'clear') {
+	print(sprintf('%J\n', cmd_clear()));
+} else if (action == 'status') {
+	print(sprintf('%J\n', load_state()));
+} else {
+	print('{"ok":false,"error":"Usage: g2425g-controls [apply|cron|kick <mac>|wol <mac>|drops|clear|status]"}\n');
+	exit(1);
+}

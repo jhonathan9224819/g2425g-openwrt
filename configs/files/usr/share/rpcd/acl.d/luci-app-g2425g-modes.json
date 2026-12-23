@@ -1,0 +1,43 @@
+{
+	"luci-app-g2425g-modes": {
+		"description": "Grant access to Nokia G-2425G Router Mode Manager, Data Usage & Device Controls",
+		"read": {
+			"ubus": {
+				"luci.g2425g": [
+					"status",
+					"scan",
+					"check_update",
+					"usage",
+					"usage_detail",
+					"diagnostics",
+					"controls_status"
+				],
+				"luci.g2425g_extras": [
+					"call"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.g2425g": [
+					"apply",
+					"reconnect_wwan",
+					"protect_sysupgrade",
+					"online_upgrade",
+					"usage_action",
+					"set_device_control",
+					"kick_device",
+					"wol_device",
+					"set_dns_block",
+					"set_static_lease",
+					"bulk_control",
+					"set_global_www_block",
+					"set_global_speed_limit"
+				],
+				"luci.g2425g_extras": [
+					"call"
+				]
+			}
+		}
+	}
+}

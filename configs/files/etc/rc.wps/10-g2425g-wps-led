@@ -1,0 +1,10 @@
+#!/bin/sh
+# Activate WPS LED blink for 120s when the physical WPS button is pressed.
+# Always returns non-zero (1) so 40-wps_ap / 50-wps_sta still run!
+
+[ "$ACTION" = "released" ] || exit 1
+NOW=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+echo $((NOW + 120)) > /tmp/g2425g-wps-until
+PID=$(cat /var/run/g2425g-leds.pid 2>/dev/null)
+[ -n "$PID" ] && kill -USR1 "$PID" 2>/dev/null || true
+exit 1

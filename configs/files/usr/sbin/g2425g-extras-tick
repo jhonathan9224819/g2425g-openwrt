@@ -1,0 +1,153 @@
+#!/bin/sh
+# /usr/sbin/g2425g-extras-tick
+# Lightweight periodic helper for Nokia G-2425G-A (zero hardcoding, minimal flash writes):
+#   - Signal / latency ring buffer (/tmp/g2425g_sig_hist.json, max 40 lines)
+#   - ISP outage transition log (/etc/g2425g_outages.json, writes ONLY on flip!)
+#   - Auto-rollback safety timer (/var/run/g2425g_rollback.pending)
+#   - Scheduled reboot (guarded to year >= 2025)
+#   - LED stealth / night schedule (/tmp/g2425g_leds_off + /sys/class/leds/*)
+#   - Optional user-configured webhook POST
+
+SETTINGS="/etc/g2425g_settings.json"
+SIG_HIST="/tmp/g2425g_sig_hist.json"
+OUTAGES="/etc/g2425g_outages.json"
+LAST_OK="/tmp/g2425g_prev_inet_ok"
+ROLLBACK_FILE="/var/run/g2425g_rollback.pending"
+REBOOT_MARK="/tmp/g2425g_reboot_done"
+LED_OFF_MARK="/tmp/g2425g_leds_off"
+
+jget() {
+    KEY="$1"
+    [ -f "$SETTINGS" ] || return 0
+    ucode -e "import { readfile } from 'fs'; let d = json(readfile('$SETTINGS') || '{}'); let v = d['$KEY']; if (v !== null && v !== undefined) print(v);" 2>/dev/null || true
+}
+
+NOW=$(date +%s 2>/dev/null || echo 0)
+
+# 1. Auto-rollback safety timer
+if [ -f "$ROLLBACK_FILE" ]; then
+    EXP=$(awk -F= '/^EXPIRES=/{print $2; exit}' "$ROLLBACK_FILE" 2>/dev/null)
+    SNAP=$(awk -F= '/^SNAP=/{print $2; exit}' "$ROLLBACK_FILE" 2>/dev/null)
+    if [ -n "$EXP" ] && [ "$NOW" -ge "$EXP" ] 2>/dev/null; then
+        rm -f "$ROLLBACK_FILE"
+        if [ -n "$SNAP" ] && [ -d "/etc/g2425g_snapshots/$SNAP" ]; then
+            cp -f "/etc/g2425g_snapshots/$SNAP/"* /etc/config/ 2>/dev/null || true
+            for f in /etc/g2425g_snapshots/"$SNAP"/g2425g_*.json; do
+                [ -f "$f" ] && cp -f "$f" /etc/ 2>/dev/null || true
+            done
+            (sleep 1; /etc/init.d/firewall reload; /etc/init.d/dnsmasq restart; /etc/init.d/network reload; wifi reload) >/tmp/g2425g_rollback.log 2>&1 &
+        fi
+    fi
+fi
+
+# 2. LEDs off / night schedule (POSIX ash-safe zero stripping!)
+LOFF=$(jget leds_off)
+NEN=$(jget led_night_enabled)
+NST=$(jget led_night_start)
+NED=$(jget led_night_end)
+FORCE_OFF="0"
+[ "$LOFF" = "true" ] || [ "$LOFF" = "1" ] && FORCE_OFF="1"
+if [ "$FORCE_OFF" = "0" ] && { [ "$NEN" = "true" ] || [ "$NEN" = "1" ]; } && [ -n "$NST" ] && [ -n "$NED" ]; then
+    SH=$(echo "$NST" | cut -d: -f1 | sed 's/^0*//'); SM=$(echo "$NST" | cut -d: -f2 | sed 's/^0*//')
+    EH=$(echo "$NED" | cut -d: -f1 | sed 's/^0*//'); EM=$(echo "$NED" | cut -d: -f2 | sed 's/^0*//')
+    CH=$(date '+%H' 2>/dev/null | sed 's/^0*//'); CM=$(date '+%M' 2>/dev/null | sed 's/^0*//')
+    CUR=$(( ${CH:-0} * 60 + ${CM:-0} ))
+    SMN=$(( ${SH:-0} * 60 + ${SM:-0} ))
+    EMN=$(( ${EH:-0} * 60 + ${EM:-0} ))
+    if [ "$SMN" -lt "$EMN" ]; then
+        [ "$CUR" -ge "$SMN" ] && [ "$CUR" -lt "$EMN" ] && FORCE_OFF="1"
+    elif [ "$SMN" -gt "$EMN" ]; then
+        { [ "$CUR" -ge "$SMN" ] || [ "$CUR" -lt "$EMN" ]; } && FORCE_OFF="1"
+    fi
+fi
+if [ "$FORCE_OFF" = "1" ]; then
+    if [ ! -f "$LED_OFF_MARK" ]; then
+        touch "$LED_OFF_MARK"
+        if [ -x /etc/init.d/g2425g-leds ]; then /etc/init.d/g2425g-leds stop >/dev/null 2>&1 || true; else PID=$(cat /var/run/g2425g-leds.pid 2>/dev/null); [ -n "$PID" ] && kill "$PID" 2>/dev/null || true; fi
+        for l in /sys/class/leds/*; do
+            [ -e "$l/trigger" ] && echo none > "$l/trigger" 2>/dev/null || true
+            [ -e "$l/brightness" ] && echo 0 > "$l/brightness" 2>/dev/null || true
+        done
+    fi
+elif [ -f "$LED_OFF_MARK" ]; then
+    rm -f "$LED_OFF_MARK"
+    /etc/init.d/led restart >/dev/null 2>&1 || true
+    if [ -x /etc/init.d/g2425g-leds ]; then /etc/init.d/g2425g-leds start >/dev/null 2>&1 || true; elif [ -x /usr/libexec/g2425g-leds ]; then /usr/libexec/g2425g-leds >/dev/null 2>&1 & fi
+fi
+
+# 3. Scheduled reboot (only when clock plausibly synced, year >= 2025)
+YEAR=$(date '+%Y' 2>/dev/null || echo 2024)
+if [ "$YEAR" -ge 2025 ] 2>/dev/null; then
+    REN=$(jget reboot_sched_enabled)
+    RTIME=$(jget reboot_sched_time)
+    RDAYS=$(jget reboot_sched_days)
+    if { [ "$REN" = "true" ] || [ "$REN" = "1" ]; } && [ -n "$RTIME" ]; then
+        CUR_HM=$(date '+%H:%M' 2>/dev/null)
+        CUR_DAY=$(date '+%a' 2>/dev/null | tr 'A-Z' 'a-z')
+        TODAY=$(date '+%Y-%m-%d' 2>/dev/null)
+        LAST_RB=$(cat "$REBOOT_MARK" 2>/dev/null || true)
+        if [ "$CUR_HM" = "$RTIME" ] && [ "$LAST_RB" != "$TODAY" ]; then
+            DAY_OK="0"
+            if [ -z "$RDAYS" ] || echo ",$RDAYS," | grep -q ",$CUR_DAY,"; then DAY_OK="1"; fi
+            if [ "$DAY_OK" = "1" ]; then
+                echo "$TODAY" > "$REBOOT_MARK"
+                sync
+                reboot >/dev/null 2>&1 || reboot -f >/dev/null 2>&1
+            fi
+        fi
+    fi
+fi
+
+# 4. Signal / latency ring buffer (dynamically discover active STA iface)
+STA_IF=$(iw dev 2>/dev/null | awk '/Interface /{ifn=$2} /type managed/{print ifn; exit}')
+RSSI="0"; NOISE="-90"; SNR="0"; CHAN="0"
+if [ -n "$STA_IF" ]; then
+    RSSI=$(iw dev "$STA_IF" link 2>/dev/null | awk '/signal:/{print $2; exit}')
+    NOISE=$(iwinfo "$STA_IF" info 2>/dev/null | awk '/Noise:/{print $2; exit}')
+    CHAN=$(iw dev "$STA_IF" info 2>/dev/null | awk '/channel /{print $2; exit}')
+    [ -n "$RSSI" ] && [ -n "$NOISE" ] && SNR=$(( RSSI - NOISE ))
+fi
+[ -n "$RSSI" ] || RSSI="0"
+[ -n "$NOISE" ] || NOISE="-90"
+[ -n "$SNR" ] || SNR="0"
+[ -n "$CHAN" ] || CHAN="0"
+
+RTT=$(ping -c 1 -W 1 1.1.1.1 2>/dev/null | awk -F'time=' 'NF>1{split($2,a," "); print a[1]; exit}')
+LOSS="0"; CUR_OK="1"
+[ -z "$RTT" ] && { RTT="0"; LOSS="100"; CUR_OK="0"; }
+
+TMP_S="${SIG_HIST}.tmp"
+{ [ -f "$SIG_HIST" ] && tail -n 39 "$SIG_HIST"; printf '%s|%s|%s|%s|%s|%s|%s\n' "$NOW" "$RSSI" "$NOISE" "$SNR" "$CHAN" "$RTT" "$LOSS"; } > "$TMP_S" 2>/dev/null && mv -f "$TMP_S" "$SIG_HIST"
+
+# 5. ISP outage transition log + optional user-configured webhook POST (flash-safe: ONLY on flip!)
+PREV_OK=$(cat "$LAST_OK" 2>/dev/null || echo "$CUR_OK")
+if [ "$CUR_OK" != "$PREV_OK" ]; then
+    echo "$CUR_OK" > "$LAST_OK"
+    TS_STR=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$NOW")
+    [ "$CUR_OK" = "0" ] && EVT="down" || EVT="up"
+    TMP_O="${OUTAGES}.tmp"
+    { [ -f "$OUTAGES" ] && tail -n 99 "$OUTAGES"; printf '%s|%s|%s|openwrt\n' "$NOW" "$TS_STR" "$EVT"; } > "$TMP_O" 2>/dev/null && mv -f "$TMP_O" "$OUTAGES"
+    WH=$(jget webhook_url)
+    if [ -n "$WH" ]; then
+        MSG="[Nokia G-2425G-A] WAN/Internet ${EVT} at ${TS_STR}"
+        curl -sS --max-time 4 -H "Content-Type: application/json" \
+            -d "{\"content\":\"${MSG}\",\"text\":\"${MSG}\"}" "$WH" >/dev/null 2>&1 &
+    fi
+fi
+
+# 6. Optional weekly auto-update of ONLY luci-app-filemanager (never touches kernel/firmware/Cortex!)
+if [ "$YEAR" -ge 2025 ] 2>/dev/null && [ "$CUR_OK" = "1" ]; then
+    FMA=$(jget fm_autoupdate)
+    if [ "$FMA" = "1" ] || [ "$FMA" = "true" ]; then
+        FM_STAMP="/etc/g2425g_fm_last_auto"
+        LAST_FM=$(cat "$FM_STAMP" 2>/dev/null || echo 0)
+        DIFF_FM=$(( NOW - ${LAST_FM:-0} ))
+        if [ "$DIFF_FM" -ge 604800 ] 2>/dev/null; then
+            OV_KB=$(df -k /overlay 2>/dev/null | awk 'NR==2{print $4}')
+            if [ "${OV_KB:-0}" -ge 1024 ] 2>/dev/null; then
+                echo "$NOW" > "$FM_STAMP"
+                (apk update >/dev/null 2>&1 && apk add --upgrade luci-app-filemanager >/dev/null 2>&1 && rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*) &
+            fi
+        fi
+    fi
+fi

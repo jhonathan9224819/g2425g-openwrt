@@ -1,0 +1,3480 @@
+'use strict';
+
+import { readfile, writefile, access, popen, lsdir } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+const SYSUPGRADE_KEEP_PATHS = [
+	'/etc/sysupgrade.conf',
+	'/etc/g2425g_aliases.json',
+	'/etc/g2425g_uplinks.json',
+	'/etc/g2425g_controls.json',
+	'/etc/g2425g_settings.json',
+	'/etc/g2425g_outages.json',
+	'/etc/g2425g_watchlist.json',
+	'/etc/g2425g_guest.json',
+	'/etc/g2425g_events.json',
+	'/etc/g2425g_snapshots',
+	'/etc/hotplug.d/iface/85-relayd',
+	'/etc/hotplug.d/iface/99-g2425g-leds',
+	'/etc/hotplug.d/net/85-wifi-leds',
+	'/etc/hotplug.d/net/99-g2425g-leds',
+	'/etc/rc.wps/10-g2425g-wps-led',
+	'/etc/init.d/g2425g-controls',
+	'/etc/init.d/g2425g-extras',
+	'/usr/libexec/g2425g-leds',
+	'/usr/libexec/g2425g-controls',
+	'/usr/sbin/g2425g-extras-tick',
+	'/usr/share/rpcd/ucode/cortex-update.uc',
+	'/usr/share/rpcd/ucode/g2425g',
+	'/usr/share/rpcd/ucode/g2425g_extras.uc',
+	'/usr/share/rpcd/acl.d/luci-app-g2425g-modes.json',
+	'/usr/share/luci/menu.d/luci-app-g2425g-modes.json',
+	'/www/cgi-bin/g2425g-usb',
+	'/www/luci-static/resources/g2425g/extras.js',
+	'/www/luci-static/resources/g2425g/extras.css',
+	'/www/luci-static/resources/view/network/g2425g-portal.js',
+	'/www/luci-static/resources/view/network/g2425g-modes.js'
+];
+
+function run_cmd(cmd) {
+	let fd = popen(cmd);
+	if (!fd) return '';
+	let txt = fd.read('all') || '';
+	fd.close();
+	return txt;
+}
+
+function get_system_meta() {
+	let rel_raw = readfile('/etc/openwrt_release') || '';
+	let rev = '', desc = '', rel = '';
+	for (let ln in split(rel_raw, '\n')) {
+		let m1 = match(ln, /^DISTRIB_REVISION='([^']*)'/);
+		if (m1) rev = m1[1];
+		let m2 = match(ln, /^DISTRIB_DESCRIPTION='([^']*)'/);
+		if (m2) desc = m2[1];
+		let m3 = match(ln, /^DISTRIB_RELEASE='([^']*)'/);
+		if (m3) rel = m3[1];
+	}
+	let kernel = trim(run_cmd('uname -r 2>/dev/null'));
+	let build_date = trim(run_cmd('uname -v 2>/dev/null'));
+	let tmp_free_mb = int(trim(run_cmd("df -m /tmp 2>/dev/null | awk 'NR==2{print $4}'")) || '0');
+	return { rev: rev, desc: desc, rel: rel, kernel: kernel, build_date: build_date, tmp_free_mb: tmp_free_mb };
+}
+
+function check_sysupgrade_protected() {
+	let cur = readfile('/etc/sysupgrade.conf') || '';
+	let lines = {};
+	for (let ln in split(cur, '\n')) {
+		let t = trim(ln);
+		if (t && substr(t, 0, 1) != '#') lines[t] = true;
+	}
+	let missing = [];
+	for (let p in SYSUPGRADE_KEEP_PATHS) {
+		if (!lines[p]) push(missing, p);
+	}
+	return { protected: length(missing) == 0, total: length(SYSUPGRADE_KEEP_PATHS), missing: missing };
+}
+
+function ensure_sysupgrade_protected() {
+	let cur = readfile('/etc/sysupgrade.conf') || '';
+	let st = check_sysupgrade_protected();
+	if (!length(st.missing)) return { ok: true, added: 0, total: st.total };
+	let out = (length(cur) > 0 && substr(cur, length(cur) - 1) != '\n') ? (cur + '\n') : cur;
+	for (let p in st.missing) out += p + '\n';
+	writefile('/etc/sysupgrade.conf', out);
+	return { ok: true, added: length(st.missing), total: st.total };
+}
+
+function parse_build_epoch(uname_v) {
+	// Convert "#0 SMP Thu Nov 19 17:08:01 2026" -> comparable integer YYYYMMDDHHMMSS
+	let months = { Jan:1, Feb:2, Mar:3, Apr:4, May:5, Jun:6, Jul:7, Aug:8, Sep:9, Oct:10, Nov:11, Dec:12 };
+	let m = match(uname_v || '', /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d+)\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})/);
+	if (!m) return 0;
+	return int(m[6]) * 10000000000 + (months[m[1]] || 1) * 100000000 + int(m[2]) * 1000000 + int(m[3]) * 10000 + int(m[4]) * 100 + int(m[5]);
+}
+
+function parse_iso_epoch(iso) {
+	let m = match(iso || '', /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/);
+	if (!m) return 0;
+	return int(m[1]) * 10000000000 + int(m[2]) * 100000000 + int(m[3]) * 1000000 + int(m[4]) * 10000 + int(m[5]) * 100 + int(m[6]);
+}
+
+function sh_quote(s) {
+	return "'" + replace(s + '', "'", "'\\''") + "'";
+}
+
+function first_str(v) {
+	if (type(v) == 'array') return length(v) > 0 ? (v[0] + '') : '';
+	return (v != null) ? (v + '') : '';
+}
+
+function strip_cidr(ip) {
+	return replace(first_str(ip), /\/\d+$/, '');
+}
+
+function ensure_cidr(ip, defmask) {
+	let s = trim(first_str(ip));
+	if (!s) return '';
+	if (index(s, '/') >= 0) return s;
+	return s + '/' + (defmask || '24');
+}
+
+function is_valid_ipv4(ip) {
+	let bare = strip_cidr(ip);
+	let m = match(bare, /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+	if (!m) return false;
+	for (let i = 1; i <= 4; i++) {
+		let v = int(m[i]);
+		if (v < 0 || v > 255) return false;
+	}
+	return true;
+}
+
+function normalize_mac(raw) {
+	let h = replace(uc(trim(raw + '')), /[^0-9A-F]/g, '');
+	if (length(h) != 12) return '';
+	return sprintf('%s:%s:%s:%s:%s:%s',
+		substr(h, 0, 2), substr(h, 2, 2), substr(h, 4, 2),
+		substr(h, 6, 2), substr(h, 8, 2), substr(h, 10, 2));
+}
+
+function discover_lan_ports(ctx) {
+	let ports = [];
+	let seen = {};
+	let br_raw = readfile('/etc/board.json');
+	if (br_raw) {
+		try {
+			let bj = json(br_raw);
+			if (bj?.network?.lan?.ports && type(bj.network.lan.ports) == 'array') {
+				for (let p in bj.network.lan.ports) {
+					if (!seen[p]) { seen[p] = true; push(ports, p); }
+				}
+			}
+			if (bj?.network?.wan?.device && match(bj.network.wan.device, /^lan\d+$/) && !seen[bj.network.wan.device]) {
+				seen[bj.network.wan.device] = true;
+				push(ports, bj.network.wan.device);
+			}
+		} catch (e) {}
+	}
+	if (!length(ports)) {
+		let devs = lsdir('/sys/class/net') || [];
+		let cand = filter(devs, d => match(d, /^lan\d+$/));
+		sort(cand);
+		for (let p in cand) {
+			if (!seen[p]) { seen[p] = true; push(ports, p); }
+		}
+	}
+	if (!length(ports) && ctx) {
+		ctx.foreach('network', 'device', s => {
+			if (s.name == 'br-lan' && type(s.ports) == 'array') {
+				for (let p in s.ports) {
+					if (!seen[p]) { seen[p] = true; push(ports, p); }
+				}
+			}
+		});
+	}
+	return ports;
+}
+
+function discover_radios(ctx) {
+	let radios = { '2g': null, '5g': null, all: [] };
+	let ap_ifaces = {};
+	ctx.foreach('wireless', 'wifi-iface', s => {
+		if ((s.mode || 'ap') == 'ap' && s.device && !ap_ifaces[s.device]) {
+			ap_ifaces[s.device] = s['.name'];
+		}
+	});
+	ctx.foreach('wireless', 'wifi-device', s => {
+		let rname = s['.name'];
+		let band = lc(s.band || '');
+		let entry = {
+			name: rname,
+			band: band,
+			ap_iface: ap_ifaces[rname] || null,
+			path: s.path || ''
+		};
+		push(radios.all, entry);
+		if (band == '2g' && !radios['2g']) radios['2g'] = entry;
+		if (band == '5g' && !radios['5g']) radios['5g'] = entry;
+	});
+	return radios;
+}
+
+function find_phy_for_radio(radio_name, wstat) {
+	let rinfo = wstat?.[radio_name];
+	if (rinfo && type(rinfo.interfaces) == 'array') {
+		for (let iface in rinfo.interfaces) {
+			if (iface.ifname && access(`/sys/class/net/${iface.ifname}/phy80211/name`)) {
+				let p = trim(readfile(`/sys/class/net/${iface.ifname}/phy80211/name`) || '');
+				if (p) return p;
+			}
+		}
+	}
+	if (match(radio_name, /^radio(\d+)$/)) {
+		return replace(radio_name, /^radio/, 'phy');
+	}
+	return 'phy0';
+}
+
+function laa_mac_for_phy(phy) {
+	let raw = trim(readfile(`/sys/class/ieee80211/${phy}/macaddress`) || '');
+	if (!raw) raw = trim(readfile('/sys/class/net/br-lan/address') || '');
+	let m = match(raw, /^([0-9a-fA-F]{2}):(.*)$/);
+	if (m) {
+		let b0 = hex(m[1]);
+		let new_b0 = (b0 | 0x02);
+		if (new_b0 == b0) new_b0 = b0 ^ 0x06;
+		return sprintf('%02x:%s', new_b0, lc(m[2]));
+	}
+	let uuid = replace(trim(readfile('/proc/sys/kernel/random/uuid') || '020000000001'), /-/g, '');
+	return sprintf('02:%s:%s:%s:%s:%s', substr(uuid, 0, 2), substr(uuid, 2, 2), substr(uuid, 4, 2), substr(uuid, 6, 2), substr(uuid, 8, 2));
+}
+
+function discover_non_dfs_5g_chans(phy) {
+	if (!phy) return [];
+	let txt = run_cmd(`iw phy ${sh_quote(phy)} info 2>/dev/null`);
+	let chans = [];
+	for (let ln in split(txt, '\n')) {
+		if (index(ln, '(radar detection)') >= 0 || index(ln, '(disabled)') >= 0 || index(ln, '(no IR)') >= 0)
+			continue;
+		let mc = match(ln, /\*\s*(\d+)\.\d+\s*MHz\s*\[(\d+)\]/);
+		if (mc && int(mc[1]) >= 5000) push(chans, mc[2]);
+	}
+	return chans;
+}
+
+function find_bridge_device_sec(ctx, devname) {
+	let found = '@device[0]';
+	ctx.foreach('network', 'device', s => {
+		if (s.name == devname) {
+			found = s['.name'];
+			return false;
+		}
+	});
+	return found;
+}
+
+function find_fw_zone_sec(ctx, zname, fallback_idx) {
+	let found = `@zone[${fallback_idx}]`;
+	ctx.foreach('firewall', 'zone', s => {
+		if (s.name == zname) {
+			found = s['.name'];
+			return false;
+		}
+	});
+	return found;
+}
+
+function find_fw_defaults_sec(ctx) {
+	let found = '@defaults[0]';
+	ctx.foreach('firewall', 'defaults', s => {
+		found = s['.name'];
+		return false;
+	});
+	return found;
+}
+
+function detect_board_model() {
+	let m = trim(readfile('/tmp/sysinfo/model') || '');
+	return m || 'OpenWrt Router';
+}
+
+function find_sta_sec(ctx) {
+	let found = '';
+	ctx.foreach('wireless', 'wifi-iface', s => {
+		if (s.mode == 'sta' && !found) {
+			found = s['.name'];
+			return false;
+		}
+	});
+	return found;
+}
+
+function find_relay_sec(ctx) {
+	let found = '';
+	ctx.foreach('network', 'interface', s => {
+		if (s.proto == 'relay' && !found) {
+			found = s['.name'];
+			return false;
+		}
+	});
+	return found;
+}
+
+function read_led_on(name) {
+	let v = trim(readfile(`/sys/class/leds/${name}/brightness`) || '0');
+	return int(v) > 0;
+}
+
+function is_online_update_disabled(ctx) {
+	return ctx.get('cortex-update', 'settings', 'disabled') == '1';
+}
+
+function read_nokia_release() {
+	let raw = readfile('/etc/g2425g-release') || '';
+	for (let ln in split(raw, '\n')) {
+		let m = match(ln, /^RELEASE=([^\r\n]+)/);
+		if (m) return trim(m[1]);
+	}
+	return '';
+}
+
+function get_gpon_netdev() {
+	let sh = readfile('/lib/g2425g/gpon.sh') || '';
+	for (let ln in split(sh, '\n')) {
+		let m = match(trim(ln), /^GPON_NETDEV=([A-Za-z0-9_-]+)$/);
+		if (m) return m[1];
+	}
+	return 'pon0';
+}
+
+function read_nokia_gpon_files() {
+	let pon_dev = get_gpon_netdev();
+	let phase = trim(readfile('/var/run/g2425g-fibre/phase') || '');
+	let omci = {};
+	let oraw = readfile('/var/run/g2425g-omci/status.json');
+	if (oraw) {
+		try { omci = json(oraw) || {}; } catch (e) {}
+	}
+	let carrier = trim(readfile(`/sys/class/net/${pon_dev}/carrier`) || '0') == '1';
+	let onu_num = (omci.onu_state != null) ? int(omci.onu_state) : 0;
+	let onu_str = onu_num > 0 ? (`O${onu_num}`) : (carrier ? 'O5' : 'O1');
+	let sync_str = (onu_num >= 2 || carrier) ? 'locked' : 'searching';
+	let los_bool = (phase == 'no-signal' || (!carrier && onu_num <= 1));
+	return {
+		onu_state: onu_str,
+		sync: sync_str,
+		los: los_bool,
+		carrier: carrier,
+		service: { phase: phase },
+		rx_power_dbm: null
+	};
+}
+
+function compute_nokia_led(mode, has_gpon, gpon_st, wan_st, wwan_st, relay_pid, wwan_ssid) {
+	let def_rt = trim(run_cmd('ip -4 route show default 2>/dev/null'));
+	let has_def = length(def_rt) > 0;
+	let wan_led_on = read_led_on('green:wan-online');
+	let onu = gpon_st?.onu_state || '';
+	let sync = gpon_st?.sync || '';
+	let phase = gpon_st?.service?.phase || '';
+	if (mode == 'gpon') {
+		if (onu == 'O5' && (wan_st?.up || has_def)) {
+			return { state: 'online', color: 'green', reason: 'GPON O5 Online — Fiber WAN Connected' };
+		}
+		if (onu == 'O2' || onu == 'O3' || onu == 'O4' || sync == 'locked') {
+			return { state: 'connecting', color: 'amber', reason: `GPON Registering (${onu || sync})` };
+		}
+		return { state: 'offline', color: 'red', reason: (phase == 'no-signal' || sync == 'searching') ? 'GPON fiber disconnected (Optical LOS)' : 'GPON waiting for fiber signal' };
+	}
+	if (mode == 'repeater_relayd' || mode == 'repeater_wwan') {
+		if (wwan_st?.up && (mode == 'repeater_wwan' || relay_pid) && (has_def || wan_led_on)) {
+			return { state: 'online', color: 'green', reason: `Connected to "${wwan_ssid}" — Internet Online` };
+		}
+		if (wwan_st?.up) {
+			return { state: 'connecting', color: 'amber', reason: `Connected to "${wwan_ssid}" — ${(mode == 'repeater_relayd' && !relay_pid) ? 'starting relay bridge' : 'checking route'}` };
+		}
+		return { state: 'offline', color: 'red', reason: wwan_ssid ? `Connecting to "${wwan_ssid}"...` : 'No upstream Wi-Fi configured' };
+	}
+	if (mode == 'router') {
+		if (wan_st?.up && has_def) {
+			return { state: 'online', color: 'green', reason: 'Ethernet WAN Connected — Internet Online' };
+		}
+		return { state: 'offline', color: 'red', reason: 'Ethernet WAN disconnected' };
+	}
+	if (mode == 'ap_bridge') {
+		if (has_def || wan_led_on) {
+			return { state: 'online', color: 'green', reason: 'Wired Bridge / AP Ready — Upstream Active' };
+		}
+		return { state: 'connecting', color: 'amber', reason: 'Wired Bridge / AP Ready — Waiting for main router' };
+	}
+	return { state: wan_led_on ? 'online' : 'offline', color: wan_led_on ? 'green' : 'red', reason: wan_led_on ? 'Online' : 'Offline' };
+}
+
+function read_port_status(ubus, ports_list) {
+	const devs = ubus.call('network.device', 'status') || {};
+	let res = [];
+	for (let p in ports_list) {
+		let d = devs[p] || {};
+		let carrier = d.carrier == true;
+		let speed = '';
+		if (carrier) {
+			let sp = trim(readfile(`/sys/class/net/${p}/speed`) || '');
+			if (sp && int(sp) > 0) speed = sp + 'M';
+			else if (d.speed) speed = d.speed;
+		}
+		push(res, {
+			name: p,
+			up: carrier,
+			speed: speed
+		});
+	}
+	return res;
+}
+
+function parse_iwinfo_scan(dev, band) {
+	let fd = popen(`iwinfo ${sh_quote(dev)} scan 2>/dev/null`);
+	if (!fd) return [];
+	let txt = fd.read('all') || '';
+	fd.close();
+
+	let items = [];
+	let cur = null;
+	for (let line in split(txt, '\n')) {
+		let m_cell = match(line, /^\s*Cell \d+ - Address:\s*([0-9A-Fa-f:]+)/);
+		if (m_cell) {
+			if (cur && cur.ssid) push(items, cur);
+			cur = { bssid: uc(m_cell[1]), ssid: '', band: band, channel: 0, signal: -100, encryption: 'psk2' };
+			continue;
+		}
+		if (!cur) continue;
+		let m_essid = match(line, /^\s*ESSID:\s*"(.*)"\s*$/);
+		if (m_essid) { cur.ssid = m_essid[1]; continue; }
+		let m_ch = match(line, /Channel:\s*(\d+)/);
+		if (m_ch) { cur.channel = int(m_ch[1]); continue; }
+		let m_sig = match(line, /Signal:\s*(-?\d+)\s*dBm/);
+		if (m_sig) { cur.signal = int(m_sig[1]); continue; }
+		let m_enc = match(line, /^\s*Encryption:\s*(.+)$/);
+		if (m_enc) {
+			let e = lc(trim(m_enc[1]));
+			if (index(e, 'none') >= 0) cur.encryption = 'none';
+			else if (index(e, 'sae') >= 0 && index(e, 'psk') >= 0) cur.encryption = 'sae-mixed';
+			else if (index(e, 'sae') >= 0) cur.encryption = 'sae';
+			else if (index(e, 'wpa2') >= 0 || index(e, 'ccmp') >= 0 || index(e, 'psk-sha256') >= 0) cur.encryption = 'psk2';
+			else cur.encryption = 'psk';
+		}
+	}
+	if (cur && cur.ssid) push(items, cur);
+	return items;
+}
+
+function freq_to_chan(freq) {
+	let f = int(freq);
+	if (f == 2484) return 14;
+	if (f >= 2412 && f <= 2472) return (f - 2407) / 5;
+	if (f >= 5000 && f <= 5900) return (f - 5000) / 5;
+	return 0;
+}
+
+function parse_iw_scan(dev, band) {
+	let txt = '';
+	for (let cmd in [
+		`iw dev ${sh_quote(dev)} scan 2>/dev/null`,
+		`iw dev ${sh_quote(dev)} scan passive 2>/dev/null`,
+		`iw dev ${sh_quote(dev)} scan dump 2>/dev/null`
+	]) {
+		let fd = popen(cmd);
+		if (fd) {
+			txt = fd.read('all') || '';
+			fd.close();
+			if (index(txt, 'BSS ') >= 0) break;
+		}
+	}
+	if (!txt) return [];
+
+	let items = [];
+	let cur = null;
+	let has_wpa = false;
+	let has_rsn = false;
+	let has_sae = false;
+	let has_psk = false;
+
+	function flush_cur() {
+		if (!cur || !cur.ssid) return;
+		if (has_sae && has_psk) cur.encryption = 'sae-mixed';
+		else if (has_sae) cur.encryption = 'sae';
+		else if (has_rsn) cur.encryption = 'psk2';
+		else if (has_wpa) cur.encryption = 'psk';
+		else cur.encryption = 'none';
+		push(items, cur);
+	}
+
+	for (let line in split(txt, '\n')) {
+		let m_bss = match(line, /^BSS ([0-9a-fA-F:]{17})/);
+		if (m_bss) {
+			flush_cur();
+			cur = { bssid: uc(m_bss[1]), ssid: '', band: band, channel: 0, signal: -100, encryption: 'none' };
+			has_wpa = false; has_rsn = false; has_sae = false; has_psk = false;
+			continue;
+		}
+		if (!cur) continue;
+		let m_freq = match(line, /^\s*freq:\s*(\d+)/);
+		if (m_freq) { cur.channel = freq_to_chan(m_freq[1]); continue; }
+		let m_sig = match(line, /^\s*signal:\s*(-?\d+)/);
+		if (m_sig) { cur.signal = int(m_sig[1]); continue; }
+		let m_ssid = match(line, /^\s*SSID:\s*(.+)$/);
+		if (m_ssid) { cur.ssid = trim(m_ssid[1]); continue; }
+		if (match(line, /^\s*RSN:/)) { has_rsn = true; continue; }
+		if (match(line, /^\s*WPA:/)) { has_wpa = true; continue; }
+		if (index(line, 'Authentication suites:') >= 0) {
+			if (index(line, 'SAE') >= 0) has_sae = true;
+			if (index(line, 'PSK') >= 0) has_psk = true;
+		}
+	}
+	flush_cur();
+	return items;
+}
+
+function scan_band(band) {
+	const ctx = cursor();
+	const ubus = connect();
+	let radios = discover_radios(ctx);
+	let targets = [];
+	if ((band == 'all' || band == '5g') && radios['5g']) push(targets, { band: '5g', radio: radios['5g'].name });
+	if ((band == 'all' || band == '2g') && radios['2g']) push(targets, { band: '2g', radio: radios['2g'].name });
+
+	let seen = {};
+	let out = [];
+	let wstat = ubus.call('network.wireless', 'status') || {};
+	ubus.disconnect();
+
+	for (let t in targets) {
+		let devs = [];
+		let rinfo = wstat[t.radio];
+		if (rinfo && type(rinfo.interfaces) == 'array') {
+			for (let iface in rinfo.interfaces) {
+				if (iface.ifname && access(`/sys/class/net/${iface.ifname}`)) {
+					push(devs, iface.ifname);
+				}
+			}
+		}
+		if (!length(devs)) continue;
+
+		let found = [];
+		for (let dev in devs) {
+			found = parse_iwinfo_scan(dev, t.band);
+			if (length(found) > 0) break;
+		}
+		if (!length(found)) {
+			for (let dev in devs) {
+				found = parse_iw_scan(dev, t.band);
+				if (length(found) > 0) break;
+			}
+		}
+		for (let r in found) {
+			let key = `${r.band}|${r.ssid}|${r.bssid}`;
+			if (seen[key]) continue;
+			seen[key] = true;
+			push(out, r);
+		}
+	}
+	sort(out, (a, b) => b.signal - a.signal);
+	return out;
+}
+
+function parse_net_dev() {
+	let raw = readfile('/proc/net/dev') || '';
+	let out = {};
+	for (let ln in split(raw, '\n')) {
+		let colon = index(ln, ':');
+		if (colon < 0) continue;
+		let ifn = trim(substr(ln, 0, colon));
+		if (!ifn || ifn == 'lo') continue;
+		let cols = split(trim(substr(ln, colon + 1)), /[ \t]+/);
+		if (length(cols) < 12) continue;
+		out[ifn] = {
+			rx_bytes: int(cols[0]),
+			rx_pkts: int(cols[1]),
+			rx_errs: int(cols[2]),
+			rx_drop: int(cols[3]),
+			tx_bytes: int(cols[8]),
+			tx_pkts: int(cols[9]),
+			tx_errs: int(cols[10]),
+			tx_drop: int(cols[11])
+		};
+	}
+	return out;
+}
+
+function discover_self_macs() {
+	let macs = {};
+	let nets = lsdir('/sys/class/net') || [];
+	for (let n in nets) {
+		if (n == 'lo') continue;
+		let a = lc(trim(readfile(`/sys/class/net/${n}/address`) || ''));
+		if (a && a != '00:00:00:00:00:00') macs[a] = true;
+	}
+	for (let phy in (lsdir('/sys/class/ieee80211') || [])) {
+		let raw = lc(trim(readfile(`/sys/class/ieee80211/${phy}/macaddress`) || ''));
+		let m = match(raw, /^([0-9a-f]{2}):(.*)$/);
+		if (m) {
+			macs[raw] = true;
+			let b0 = hex(m[1]);
+			let new_b0 = b0 | 0x02;
+			if (new_b0 == b0) new_b0 = b0 ^ 0x06;
+			macs[sprintf('%02x:%s', new_b0, m[2])] = true;
+		}
+	}
+	return macs;
+}
+
+const CONTROLS_FILE = '/etc/g2425g_controls.json';
+
+function load_device_controls() {
+	let raw = readfile(CONTROLS_FILE);
+	if (!raw) return { devices: {} };
+	try {
+		let j = json(raw);
+		if (type(j) == 'object' && type(j.devices) == 'object') return j;
+	} catch (e) {}
+	return { devices: {} };
+}
+
+function save_device_controls(obj) {
+	writefile(CONTROLS_FILE, sprintf('%J\n', obj));
+	ensure_sysupgrade_protected();
+}
+
+function get_now_epoch_parts() {
+	let txt = trim(run_cmd('date "+%s %w %H %M"'));
+	let p = split(txt, ' ');
+	if (length(p) < 4) return { epoch: 0, wday: 0, mins: 0 };
+	return { epoch: int(p[0]), wday: int(p[1]), mins: int(p[2]) * 60 + int(p[3]) };
+}
+
+function eval_sched_active(sched, now_p) {
+	if (!sched || !sched.enabled) return false;
+	let ms = match(trim((sched.start || '') + ''), /^(\d{1,2}):(\d{2})$/);
+	let me = match(trim((sched.end || '') + ''), /^(\d{1,2}):(\d{2})$/);
+	if (!ms || !me) return false;
+	let s_min = int(ms[1]) * 60 + int(ms[2]);
+	let e_min = int(me[1]) * 60 + int(me[2]);
+	if (s_min == e_min) return false;
+	let days = (type(sched.days) == 'array' && length(sched.days) > 0) ? sched.days : [0,1,2,3,4,5,6];
+	let dok = {};
+	for (let d in days) dok[int(d)] = true;
+	let w = now_p.wday, pw = (w + 6) % 7, m = now_p.mins;
+	if (s_min < e_min) return !!dok[w] && m >= s_min && m < e_min;
+	return (m >= s_min && !!dok[w]) || (m < e_min && !!dok[pw]);
+}
+
+function load_static_leases(ctx) {
+	let by_mac = {};
+	ctx.foreach('dhcp', 'host', s => {
+		let ml = s.mac;
+		let ip = trim(first_str(s.ip));
+		let nm = trim(first_str(s.name));
+		let sid = s['.name'];
+		let arr = (type(ml) == 'array') ? ml : (ml ? split(ml + '', /[ \t,]+/) : []);
+		for (let rm in arr) {
+			let m = lc(trim(rm));
+			if (match(m, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) {
+				by_mac[m] = { sid: sid, ip: ip, name: nm };
+			}
+		}
+	});
+	return by_mac;
+}
+
+function default_ctrl_entry() {
+	return {
+		blocked: false,
+		internet_disabled: false,
+		pause_until: 0,
+		paused: false,
+		pause_remaining_s: 0,
+		sched_blocked: false,
+		internet_off: false,
+		down_kbps: 0,
+		up_kbps: 0,
+		priority: 'normal',
+		schedule: { enabled: false, days: [0,1,2,3,4,5,6], start: '22:00', end: '07:00' },
+		quota_mb: 0,
+		quota_period: 'daily',
+		quota_action: 'pause',
+		quota_exceeded: false,
+		lan_isolated: false,
+		force_dns: false,
+		block_quic: false,
+		block_p2p: false,
+		web_only: false,
+		www_exempt: false,
+		speed_exempt: false,
+		blocked_ports: '',
+		dropped_pkts: 0,
+		dropped_bytes: 0,
+		notes: '',
+		has_any: false
+	};
+}
+
+function sanitize_www_cidrs(raw) {
+	let items = (type(raw) == 'array') ? raw : split(trim((raw || '') + ''), /[ \t\r\n,;]+/);
+	let out = [];
+	let seen = {};
+	for (let tok in items) {
+		let s = trim((tok || '') + '');
+		if (!s) continue;
+		let sp = split(s, '/');
+		if (length(sp) > 2) continue;
+		let m = match(sp[0], /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+		if (!m) continue;
+		let a = int(m[1]), b = int(m[2]), c = int(m[3]), d = int(m[4]);
+		let p = 32;
+		if (length(sp) == 2) {
+			if (!match(sp[1], /^[0-9]{1,2}$/)) continue;
+			p = int(sp[1]);
+		}
+		if (a > 255 || b > 255 || c > 255 || d > 255 || p < 8 || p > 32) continue;
+		let norm = (p == 32) ? `${a}.${b}.${c}.${d}` : `${a}.${b}.${c}.${d}/${p}`;
+		if (!seen[norm]) { seen[norm] = true; push(out, norm); }
+		if (length(out) >= 16) break;
+	}
+	return out;
+}
+
+function read_ctrl_drop_map() {
+	let out = { __global_www__: { pkts: 0, bytes: 0 } };
+	let txt = run_cmd('nft list table bridge g2425g_ctrl 2>/dev/null');
+	if (!txt) return out;
+	let in_gwb = false;
+	for (let ln in split(txt, '\n')) {
+		if (match(ln, /chain[ \t]+global_www/)) { in_gwb = true; continue; }
+		if (in_gwb && match(ln, /^\s*\}/)) { in_gwb = false; continue; }
+		let mc = match(ln, /counter packets[ \t]+([0-9]+)[ \t]+bytes[ \t]+([0-9]+)/);
+		if (in_gwb && mc) {
+			out.__global_www__.pkts += int(mc[1]);
+			out.__global_www__.bytes += int(mc[2]);
+			continue;
+		}
+		let mm = match(ln, /ether[ \t]+(saddr|daddr)[ \t]+([0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2})/);
+		if (mm && mc) {
+			let mac = lc(mm[2]);
+			if (!out[mac]) out[mac] = { pkts: 0, bytes: 0 };
+			out[mac].pkts += int(mc[1]);
+			out[mac].bytes += int(mc[2]);
+		}
+	}
+	return out;
+}
+
+function get_global_www_view(store, drop_map) {
+	let gwb = store?.global_www_block || {};
+	let ex_map = {};
+	for (let m in (type(gwb.exempt_macs) == 'array' ? gwb.exempt_macs : [])) {
+		let ml = lc(trim((m || '') + ''));
+		if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) ex_map[ml] = true;
+	}
+	let ex_list = keys(ex_map);
+	sort(ex_list);
+	let gdrop = (drop_map && drop_map.__global_www__) || { pkts: 0, bytes: 0 };
+	return {
+		enabled: (gwb.enabled === true),
+		scope: (gwb.scope == 'lan_only') ? 'lan_only' : 'intranet',
+		allow_cidrs: sanitize_www_cidrs(gwb.allow_cidrs || []),
+		exempt_macs: map(ex_list, m => uc(m)),
+		dropped_pkts: gdrop.pkts || 0,
+		dropped_bytes: gdrop.bytes || 0
+	};
+}
+
+function get_global_speed_view(store) {
+	let gsl = store?.global_speed_limit || {};
+	let ex_map = {};
+	for (let m in (type(gsl.exempt_macs) == 'array' ? gsl.exempt_macs : [])) {
+		let ml = lc(trim((m || '') + ''));
+		if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) ex_map[ml] = true;
+	}
+	let ex_list = keys(ex_map);
+	sort(ex_list);
+	let dk = int(gsl.down_kbps || 0); if (dk < 0) dk = 0; if (dk > 1000000) dk = 1000000;
+	let uk = int(gsl.up_kbps || 0); if (uk < 0) uk = 0; if (uk > 1000000) uk = 1000000;
+	return {
+		enabled: (gsl.enabled === true && (dk > 0 || uk > 0)),
+		mode: (gsl.mode == 'per_device') ? 'per_device' : 'shared',
+		scope: (gsl.scope == 'all_traffic') ? 'all_traffic' : 'www_only',
+		allow_cidrs: sanitize_www_cidrs(gsl.allow_cidrs || []),
+		down_kbps: dk,
+		up_kbps: uk,
+		exempt_macs: map(ex_list, m => uc(m))
+	};
+}
+
+function build_ctrl_view(raw, now_p, drop_info) {
+	if (!raw || type(raw) != 'object') return default_ctrl_entry();
+	let blocked = (raw.blocked === true);
+	let net_dis = (raw.internet_disabled === true);
+	let pu = int(raw.pause_until || 0);
+	let paused = (pu > now_p.epoch && now_p.epoch > 0);
+	let sched_on = eval_sched_active(raw.schedule, now_p);
+	let qmb = int(raw.quota_mb || 0);
+	let qex = (raw.quota_exceeded === true);
+	let qact = (raw.quota_action == 'alert') ? 'alert' : 'pause';
+	let qper = (raw.quota_period == 'total') ? 'total' : 'daily';
+	let qpause = (qmb > 0 && qex && qact == 'pause');
+	let dk = int(raw.down_kbps || 0); if (dk < 0) dk = 0;
+	let uk = int(raw.up_kbps || 0); if (uk < 0) uk = 0;
+	let prio = (raw.priority in ['high', 'low']) ? raw.priority : 'normal';
+	let lan_isolated = (raw.lan_isolated === true);
+	let force_dns = (raw.force_dns === true);
+	let block_quic = (raw.block_quic === true);
+	let block_p2p = (raw.block_p2p === true);
+	let web_only = (raw.web_only === true);
+	let www_exempt = (raw.www_exempt === true);
+	let speed_exempt = (raw.speed_exempt === true);
+	let bports = trim((raw.blocked_ports || '') + '');
+	let sched = {
+		enabled: !!(raw.schedule?.enabled),
+		days: (type(raw.schedule?.days) == 'array' && length(raw.schedule.days) > 0) ? raw.schedule.days : [0,1,2,3,4,5,6],
+		start: trim((raw.schedule?.start || '22:00') + ''),
+		end: trim((raw.schedule?.end || '07:00') + '')
+	};
+	let internet_off = (net_dis || paused || sched_on || qpause);
+	let notes = trim((raw.notes || '') + '');
+	let has_any = (blocked || internet_off || net_dis || dk > 0 || uk > 0 || prio != 'normal' ||
+		lan_isolated || force_dns || block_quic || block_p2p || web_only || www_exempt || speed_exempt || length(bports) > 0 ||
+		sched.enabled || qmb > 0 || length(notes) > 0);
+	return {
+		blocked: blocked,
+		internet_disabled: net_dis,
+		pause_until: paused ? pu : 0,
+		paused: paused,
+		pause_remaining_s: paused ? (pu - now_p.epoch) : 0,
+		sched_blocked: sched_on,
+		internet_off: internet_off,
+		down_kbps: dk,
+		up_kbps: uk,
+		priority: prio,
+		lan_isolated: lan_isolated,
+		force_dns: force_dns,
+		block_quic: block_quic,
+		block_p2p: block_p2p,
+		web_only: web_only,
+		www_exempt: www_exempt,
+		speed_exempt: speed_exempt,
+		blocked_ports: bports,
+		dropped_pkts: drop_info ? int(drop_info.pkts || 0) : 0,
+		dropped_bytes: drop_info ? int(drop_info.bytes || 0) : 0,
+		schedule: sched,
+		quota_mb: qmb,
+		quota_period: qper,
+		quota_action: qact,
+		quota_exceeded: qex,
+		notes: notes,
+		has_any: has_any
+	};
+}
+
+function apply_controls_async() {
+	if (access('/usr/libexec/g2425g-controls')) {
+		return trim(run_cmd('/usr/libexec/g2425g-controls apply 2>/dev/null'));
+	}
+	return '';
+}
+
+function parse_iw_devices() {
+	let txt = run_cmd('iw dev 2>/dev/null');
+	let devs = {};
+	let cur = null;
+	for (let ln in split(txt, '\n')) {
+		let mi = match(ln, /^\s*Interface\s+(\S+)/);
+		if (mi) {
+			cur = { name: mi[1], type: '', ssid: '', channel: 0, band: '' };
+			devs[mi[1]] = cur;
+			continue;
+		}
+		if (!cur) continue;
+		let mt = match(ln, /^\s*type\s+(\S+)/);
+		if (mt) cur.type = lc(mt[1]);
+		let ms = match(ln, /^\s*ssid\s+(.+)$/);
+		if (ms) cur.ssid = trim(ms[1]);
+		let mc = match(ln, /^\s*channel\s+(\d+)\s+\((\d+)\s*MHz/);
+		if (mc) {
+			cur.channel = int(mc[1]);
+			cur.band = (int(mc[2]) >= 5000) ? '5g' : '2g';
+		}
+	}
+	return devs;
+}
+
+function parse_iw_stations(ifname) {
+	let txt = run_cmd(`iw dev ${sh_quote(ifname)} station dump 2>/dev/null`);
+	let list = [];
+	let cur = null;
+	for (let ln in split(txt, '\n')) {
+		let ms = match(ln, /^Station\s+([0-9a-fA-F:]+)/);
+		if (ms) {
+			if (cur) push(list, cur);
+			cur = {
+				mac: lc(ms[1]),
+				rx_bytes: 0,
+				tx_bytes: 0,
+				rx_pkts: 0,
+				tx_pkts: 0,
+				tx_retries: 0,
+				tx_failed: 0,
+				signal: null,
+				signal_avg: null,
+				tx_mbps: 0,
+				rx_mbps: 0,
+				expected_mbps: 0,
+				inactive_ms: 0,
+				connected_s: 0
+			};
+			continue;
+		}
+		if (!cur) continue;
+		let m;
+		if ((m = match(ln, /^\s*inactive time:\s*(\d+)\s*ms/))) cur.inactive_ms = int(m[1]);
+		else if ((m = match(ln, /^\s*connected time:\s*(\d+)\s*seconds/))) cur.connected_s = int(m[1]);
+		else if ((m = match(ln, /^\s*rx bytes:\s*(\d+)/))) cur.rx_bytes = int(m[1]);
+		else if ((m = match(ln, /^\s*tx bytes:\s*(\d+)/))) cur.tx_bytes = int(m[1]);
+		else if ((m = match(ln, /^\s*rx packets:\s*(\d+)/))) cur.rx_pkts = int(m[1]);
+		else if ((m = match(ln, /^\s*tx packets:\s*(\d+)/))) cur.tx_pkts = int(m[1]);
+		else if ((m = match(ln, /^\s*tx retries:\s*(\d+)/))) cur.tx_retries = int(m[1]);
+		else if ((m = match(ln, /^\s*tx failed:\s*(\d+)/))) cur.tx_failed = int(m[1]);
+		else if ((m = match(ln, /^\s*signal:\s*(-?\d+)/))) cur.signal = int(m[1]);
+		else if ((m = match(ln, /^\s*signal avg:\s*(-?\d+)/))) cur.signal_avg = int(m[1]);
+		else if ((m = match(ln, /^\s*tx bitrate:\s*([0-9.]+)/))) cur.tx_mbps = +m[1];
+		else if ((m = match(ln, /^\s*rx bitrate:\s*([0-9.]+)/))) cur.rx_mbps = +m[1];
+		else if ((m = match(ln, /^\s*expected throughput:\s*([0-9.]+)Mbps/))) cur.expected_mbps = +m[1];
+	}
+	if (cur) push(list, cur);
+	return list;
+}
+
+function parse_bridge_mac_ports(bridge_name) {
+	let br_if = bridge_name || 'br-lan';
+	let port_names = {};
+	let brifs = lsdir(`/sys/class/net/${br_if}/brif`) || [];
+	for (let p in brifs) {
+		let pno = trim(readfile(`/sys/class/net/${br_if}/brif/${p}/port_no`) || '');
+		if (pno) port_names[hex(pno)] = p;
+	}
+	let mac_port = {};
+	let txt = run_cmd(`brctl showmacs ${sh_quote(br_if)} 2>/dev/null`);
+	for (let ln in split(txt, '\n')) {
+		let m = match(ln, /^\s*(\d+)\s+([0-9a-fA-F:]{17})\s+(no|yes)\s+([0-9.]+)/);
+		if (!m || m[3] != 'no') continue;
+		let pno = int(m[1]);
+		let age = +m[4];
+		let mac = lc(m[2]);
+		if (port_names[pno] && (!mac_port[mac] || age < mac_port[mac].age)) {
+			mac_port[mac] = { iface: port_names[pno], age: age };
+		}
+	}
+	return mac_port;
+}
+
+function collect_host_metadata(ctx) {
+	let mac_host = {};
+	let mac_ipv4 = {};
+	let mac_ipv6 = {};
+	let ip_mac = {};
+	let mac_neigh_st = {};
+	let mac_lease_exp = {};
+
+	let hosts_raw = readfile('/etc/hosts') || '';
+	for (let ln in split(hosts_raw, '\n')) {
+		let m = match(ln, /^[ \t]*([^ \t]+)[ \t]+([^ \t#]+)/);
+		if (m && m[2] != 'localhost' && index(m[1], ':') < 0) {
+			ip_mac['host_' + m[1]] = m[2];
+		}
+	}
+
+	ctx.foreach('dhcp', 'host', s => {
+		let hn = trim(first_str(s.name));
+		let ip = trim(first_str(s.ip));
+		let macs = (type(s.mac) == 'array') ? s.mac : [ first_str(s.mac) ];
+		for (let rawm in macs) {
+			let mc = lc(trim(rawm + ''));
+			if (!mc) continue;
+			if (hn && !mac_host[mc]) mac_host[mc] = hn;
+			if (ip) {
+				if (!mac_ipv4[mc]) mac_ipv4[mc] = ip;
+				ip_mac[ip] = mc;
+			}
+		}
+	});
+
+	let leases_raw = readfile('/tmp/dhcp.leases') || '';
+	for (let ln in split(leases_raw, '\n')) {
+		let parts = split(trim(ln), /\s+/);
+		if (length(parts) >= 4) {
+			let exp = int(parts[0]);
+			let mc = lc(parts[1]);
+			let ip = parts[2];
+			let hn = parts[3];
+			if (mc && mc != '00:00:00:00:00:00') {
+				if (ip) { mac_ipv4[mc] = ip; ip_mac[ip] = mc; }
+				if (hn && hn != '*') mac_host[mc] = hn;
+				mac_lease_exp[mc] = exp;
+			}
+		}
+	}
+
+	for (let ln in split(run_cmd('ip -4 neigh show 2>/dev/null'), '\n')) {
+		let m = match(ln, /^(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]+)\s+(\S+)/);
+		if (m) {
+			let ip = m[1], dev = m[2], mc = lc(m[3]), st = m[4];
+			ip_mac[ip] = mc;
+			if (!mac_ipv4[mc] || st == 'REACHABLE') mac_ipv4[mc] = ip;
+			if (!mac_neigh_st[mc] || st == 'REACHABLE') mac_neigh_st[mc] = { state: st, dev: dev };
+			if (!mac_host[mc] && ip_mac['host_' + ip]) mac_host[mc] = ip_mac['host_' + ip];
+		}
+	}
+
+	for (let ln in split(run_cmd('ip -6 neigh show 2>/dev/null'), '\n')) {
+		let m = match(ln, /^([0-9a-fA-F:]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]+)\s+(\S+)/);
+		if (m && substr(lc(m[1]), 0, 4) != 'fe80') {
+			let ip6 = m[1], mc = lc(m[3]);
+			ip_mac[ip6] = mc;
+			if (!mac_ipv6[mc]) mac_ipv6[mc] = ip6;
+		}
+	}
+
+	let alias_raw = readfile('/etc/g2425g_aliases.json');
+	let mac_alias = {};
+	if (alias_raw) {
+		try {
+			let aj = json(alias_raw) || {};
+			for (let ak in keys(aj)) {
+				let nm = trim(aj[ak] + '');
+				if (nm) {
+					mac_alias[lc(ak)] = nm;
+					mac_host[lc(ak)] = nm;
+				}
+			}
+		} catch (e) {}
+	}
+
+	return {
+		mac_host: mac_host,
+		mac_alias: mac_alias,
+		mac_ipv4: mac_ipv4,
+		mac_ipv6: mac_ipv6,
+		ip_mac: ip_mac,
+		mac_neigh_st: mac_neigh_st,
+		mac_lease_exp: mac_lease_exp
+	};
+}
+
+function read_sys_health() {
+	let load_1m = trim(split(trim(readfile('/proc/loadavg') || '0'), /[ \t]+/)[0] || '0');
+	let mem_tot = 0, mem_avail = 0, mem_free = 0;
+	for (let ln in split(readfile('/proc/meminfo') || '', '\n')) {
+		let m1 = match(ln, /^MemTotal:\s*(\d+)\s*kB/);
+		if (m1) mem_tot = int(m1[1]);
+		let m2 = match(ln, /^MemAvailable:\s*(\d+)\s*kB/);
+		if (m2) mem_avail = int(m2[1]);
+		let m3 = match(ln, /^MemFree:\s*(\d+)\s*kB/);
+		if (m3) mem_free = int(m3[1]);
+	}
+	return {
+		load_1m: load_1m,
+		mem_total_kb: mem_tot,
+		mem_avail_kb: mem_avail > 0 ? mem_avail : mem_free
+	};
+}
+
+function read_device_conntrack_flows(ip, ipv6) {
+	let flows = [];
+	if (!ip && !ipv6) return flows;
+	let raw = readfile('/proc/net/nf_conntrack') || '';
+	for (let ln in split(raw, '\n')) {
+		if ((ip && index(ln, `src=${ip} `) < 0 && index(ln, `dst=${ip} `) < 0) &&
+		    (!ipv6 || (index(ln, `src=${ipv6} `) < 0 && index(ln, `dst=${ipv6} `) < 0))) {
+			continue;
+		}
+		let pm = match(ln, /^(ipv[46])\s+\d+\s+(\S+)\s+\d+\s+(\S+)/);
+		if (!pm) continue;
+		let ips = [], sps = [], dps = [], bts = [];
+		for (let t in split(trim(ln), /\s+/)) {
+			if (substr(t, 0, 4) == 'src=') push(ips, substr(t, 4));
+			else if (substr(t, 0, 4) == 'dst=') push(ips, substr(t, 4));
+			else if (substr(t, 0, 6) == 'sport=') push(sps, int(substr(t, 6)));
+			else if (substr(t, 0, 6) == 'dport=') push(dps, int(substr(t, 6)));
+			else if (substr(t, 0, 6) == 'bytes=') push(bts, int(substr(t, 6)));
+		}
+		if (length(ips) < 2 || length(bts) < 2) continue;
+		let is_out = (ips[0] == ip || ips[0] == ipv6);
+		push(flows, {
+			proto: uc(pm[2]),
+			state: index(ln, 'ESTABLISHED') >= 0 ? 'ESTABLISHED' : (index(ln, 'TIME_WAIT') >= 0 ? 'TIME_WAIT' : (index(ln, '[ASSURED]') >= 0 ? 'ASSURED' : 'ACTIVE')),
+			local_port: is_out ? (sps[0] || 0) : (dps[0] || 0),
+			remote_ip: is_out ? ips[1] : ips[0],
+			remote_port: is_out ? (dps[0] || 0) : (sps[0] || 0),
+			rx_bytes: is_out ? bts[1] : bts[0],
+			tx_bytes: is_out ? bts[0] : bts[1]
+		});
+	}
+	sort(flows, (a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
+	if (length(flows) > 40) splice(flows, 40);
+	return flows;
+}
+
+function parse_conntrack_flows(ip_mac, self_ips) {
+	let raw = readfile('/proc/net/nf_conntrack') || '';
+	let total_ct = 0;
+	let by_ip = {};
+	let cur_flows = {};
+
+	function add_ip_ct(ip, rx, tx, is_assured) {
+		if (!by_ip[ip]) by_ip[ip] = { rx: 0, tx: 0, conns: 0, assured: 0 };
+		by_ip[ip].rx += rx;
+		by_ip[ip].tx += tx;
+		by_ip[ip].conns++;
+		if (is_assured) by_ip[ip].assured++;
+	}
+
+	for (let ln in split(raw, '\n')) {
+		if (!length(trim(ln))) continue;
+		total_ct++;
+		let proto_m = match(ln, /^(ipv[46])\s+\d+\s+(\S+)\s+/);
+		if (!proto_m) continue;
+		let proto = uc(proto_m[2]);
+		let ips = [];
+		let sps = [];
+		let dps = [];
+		let bytes_list = [];
+
+		// Extract ordered src/dst/sport/dport/bytes occurrences cleanly
+		let toks = split(trim(ln), /\s+/);
+		for (let t in toks) {
+			if (substr(t, 0, 4) == 'src=') push(ips, substr(t, 4));
+			else if (substr(t, 0, 4) == 'dst=') push(ips, substr(t, 4));
+			else if (substr(t, 0, 6) == 'sport=') push(sps, int(substr(t, 6)));
+			else if (substr(t, 0, 6) == 'dport=') push(dps, int(substr(t, 6)));
+			else if (substr(t, 0, 6) == 'bytes=') push(bytes_list, int(substr(t, 6)));
+		}
+		if (length(ips) < 4 || length(bytes_list) < 2) continue;
+
+		let orig_src = ips[0], orig_dst = ips[1], rep_src = ips[2], rep_dst = ips[3];
+		if (orig_src == '127.0.0.1' || orig_src == '::1') continue;
+
+		let b_orig = bytes_list[0];
+		let b_rep = bytes_list[1];
+		let sp = length(sps) > 0 ? sps[0] : 0;
+		let dp = length(dps) > 0 ? dps[0] : 0;
+		let assured = (index(ln, '[ASSURED]') >= 0);
+
+		let local_ip = '';
+		let client_rx = 0, client_tx = 0;
+		if (ip_mac[orig_src] && !self_ips[orig_src]) {
+			local_ip = orig_src;
+			client_tx = b_orig;
+			client_rx = b_rep;
+		} else if (ip_mac[orig_dst] && !self_ips[orig_dst]) {
+			local_ip = orig_dst;
+			client_rx = b_orig;
+			client_tx = b_rep;
+		} else if (ip_mac[rep_dst] && !self_ips[rep_dst]) {
+			local_ip = rep_dst;
+			client_tx = b_orig;
+			client_rx = b_rep;
+		} else if (orig_src == '192.168.1.1' || self_ips[orig_src]) {
+			continue;
+		}
+
+		if (local_ip) {
+			add_ip_ct(local_ip, client_rx, client_tx, assured);
+			if (client_rx + client_tx > 0) {
+				let fkey = `${proto}|${orig_src}:${sp}|${orig_dst}:${dp}`;
+				cur_flows[fkey] = [ local_ip, client_rx, client_tx ];
+			}
+		}
+	}
+
+	return { total_ct: total_ct, by_ip: by_ip, flows: cur_flows };
+}
+
+function read_nlbw_periods(ctx) {
+	let seen = {};
+	let periods = [];
+	let txt = run_cmd('/usr/sbin/nlbw -c list 2>/dev/null');
+	for (let ln in split(txt, '\n')) {
+		let t = trim(ln);
+		if (match(t, /^\d{4}-\d{2}-\d{2}$/) && !seen[t]) {
+			seen[t] = true;
+			push(periods, t);
+		}
+	}
+	let dbdir = (ctx ? trim(first_str(ctx.get('nlbwmon', '@nlbwmon[0]', 'database_directory'))) : '') || '/var/lib/nlbwmon';
+	for (let fn in (lsdir(dbdir) || [])) {
+		let mf = match(fn, /^(\d{4})(\d{2})(\d{2})\.db/);
+		if (mf) {
+			let d = `${mf[1]}-${mf[2]}-${mf[3]}`;
+			if (!seen[d]) { seen[d] = true; push(periods, d); }
+		}
+	}
+	sort(periods);
+	let rev = [];
+	for (let i = length(periods) - 1; i >= 0; i--) push(rev, periods[i]);
+	return rev;
+}
+
+function read_nlbw_data(period) {
+	let arg_t = (period && match(period, /^\d{4}-\d{2}-\d{2}$/)) ? ` -t ${sh_quote(period)}` : '';
+	let raw = run_cmd(`/usr/sbin/nlbw -c json -g mac,ip,layer7${arg_t} 2>/dev/null`);
+	if (!raw || substr(trim(raw), 0, 1) != '{') return { columns: [], data: [] };
+	try {
+		return json(raw) || { columns: [], data: [] };
+	} catch (e) {
+		return { columns: [], data: [] };
+	}
+}
+
+function detect_gateway_port(mac_port) {
+	let rtxt = run_cmd('ip -4 route show default 2>/dev/null');
+	let gm = match(rtxt, /via\s+(\d+\.\d+\.\d+\.\d+)/);
+	if (!gm) return '';
+	let ntxt = run_cmd(`ip -4 neigh show ${sh_quote(gm[1])} 2>/dev/null`);
+	let mm = match(ntxt, /lladdr\s+([0-9a-fA-F:]+)/);
+	if (!mm) return '';
+	let mp = mac_port[lc(mm[1])];
+	return mp ? mp.iface : '';
+}
+
+function load_uplink_profiles() {
+	let raw = readfile('/etc/g2425g_uplinks.json');
+	if (!raw) return {};
+	try {
+		let j = json(raw);
+		return (type(j) == 'object') ? j : {};
+	} catch (e) {
+		return {};
+	}
+}
+
+function save_uplink_profile(band, ssid, enc, key, ch, bssid) {
+	if (!ssid) return;
+	let all = load_uplink_profiles();
+	let k = `${band}|${ssid}`;
+	all[k] = {
+		id: k,
+		band: band,
+		ssid: ssid,
+		enc: enc || 'psk2',
+		key: key || '',
+		channel: ch || 'auto',
+		bssid: bssid || ''
+	};
+	writefile('/etc/g2425g_uplinks.json', sprintf('%J\n', all));
+	system('chmod 600 /etc/g2425g_uplinks.json >/dev/null 2>&1');
+}
+
+function list_public_uplinks() {
+	let all = load_uplink_profiles();
+	let res = [];
+	for (let k in keys(all)) {
+		let p = all[k];
+		if (!p || !p.ssid) continue;
+		push(res, {
+			id: p.id || k,
+			band: p.band || '5g',
+			ssid: p.ssid,
+			enc: p.enc || 'psk2',
+			channel: p.channel || 'auto',
+			bssid: p.bssid || '',
+			has_key: length(p.key || '') > 0
+		});
+	}
+	sort(res, (a, b) => (a.ssid < b.ssid) ? -1 : ((a.ssid > b.ssid) ? 1 : 0));
+	return res;
+}
+
+const methods = {
+	status: {
+		call: function() {
+			const ctx = cursor();
+			const ubus = connect();
+
+			let valid_ports = discover_lan_ports(ctx);
+			let br_sec = find_bridge_device_sec(ctx, 'br-lan');
+			let radios = discover_radios(ctx);
+			let r2 = radios['2g']?.name;
+			let r5 = radios['5g']?.name;
+			let ap2_sec = radios['2g']?.ap_iface;
+			let ap5_sec = radios['5g']?.ap_iface;
+
+			let br_ports = ctx.get('network', br_sec, 'ports') || [];
+			let wan_dev = first_str(ctx.get('network', 'wan', 'device'));
+			let wan_proto = first_str(ctx.get('network', 'wan', 'proto'));
+			let lan_proto = first_str(ctx.get('network', 'lan', 'proto')) || 'static';
+			let lan_ip = first_str(ctx.get('network', 'lan', 'ipaddr')) || '192.168.1.1/24';
+			let lan_gw = first_str(ctx.get('network', 'lan', 'gateway'));
+			let lan_dns = ctx.get('network', 'lan', 'dns') || '';
+			let rescue_ip = first_str(ctx.get('network', 'lan_rescue', 'ipaddr')) || '192.168.29.254/24';
+			let relay_sec = find_relay_sec(ctx);
+			let relay_proto = relay_sec ? first_str(ctx.get('network', relay_sec, 'proto')) : '';
+			let dhcp_ignore = first_str(ctx.get('dhcp', 'lan', 'ignore')) || '0';
+
+			let sta_sec = find_sta_sec(ctx);
+			let wwan_ssid = sta_sec ? first_str(ctx.get('wireless', sta_sec, 'ssid')) : '';
+			let wwan_dev = (sta_sec ? first_str(ctx.get('wireless', sta_sec, 'device')) : '') || (r5 || r2 || '');
+			let wwan_enc = (sta_sec ? first_str(ctx.get('wireless', sta_sec, 'encryption')) : '') || 'psk2';
+			let wwan_disabled = (sta_sec ? first_str(ctx.get('wireless', sta_sec, 'disabled')) : '') || '0';
+
+			let has_xpon = !!(access('/sys/class/net/pon0') || access('/etc/init.d/g2425g-fibre') || access('/etc/init.d/g2425g-omci') || access('/etc/config/g2425g-gpon'));
+			let wwan_st = ubus.call('network.interface.wwan', 'status') || {};
+			let wan_st = ubus.call('network.interface.wan', 'status') || {};
+			let lan_st = ubus.call('network.interface.lan', 'status') || {};
+
+			let mode = 'ap_bridge';
+			if (wwan_ssid && wwan_disabled != '1' && (wwan_st.up == true || wan_st.up != true)) mode = (relay_proto == 'relay') ? 'repeater_relayd' : 'repeater_wwan';
+			else if (wan_dev && match(wan_dev, /^pon/)) mode = 'gpon';
+			else if (wan_dev && match(wan_dev, /^lan/)) mode = 'router';
+			else if (dhcp_ignore != '1') mode = 'router';
+
+			let xpon_st = {};
+			let gpon_raw = null;
+			if (has_xpon) {
+				gpon_raw = read_nokia_gpon_files();
+				xpon_st = {
+					registration_name: gpon_raw.onu_state || gpon_raw.sync || 'Init',
+					carrier: (gpon_raw.onu_state == 'O5' || gpon_raw.carrier) ? 1 : 0,
+					los: gpon_raw.los ? 1 : 0,
+					rx_power_dbm: gpon_raw.rx_power_dbm
+				};
+			}
+
+			let wwan_ip = '';
+			if (type(wwan_st['ipv4-address']) == 'array' && length(wwan_st['ipv4-address']) > 0)
+				wwan_ip = wwan_st['ipv4-address'][0].address;
+
+			let wan_ip_live = '';
+			if (type(wan_st['ipv4-address']) == 'array' && length(wan_st['ipv4-address']) > 0)
+				wan_ip_live = wan_st['ipv4-address'][0].address;
+
+			let lan_ip_live = '';
+			if (type(lan_st['ipv4-address']) == 'array' && length(lan_st['ipv4-address']) > 0)
+				lan_ip_live = lan_st['ipv4-address'][0].address;
+
+			let wwan_sig = null;
+			let wwan_if = wwan_st.l3_device || wwan_st.device || '';
+			if (wwan_if) {
+				let sfd = popen(`iwinfo ${sh_quote(wwan_if)} info 2>/dev/null`);
+				if (sfd) {
+					let stxt = sfd.read('all') || '';
+					sfd.close();
+					let ms = match(stxt, /Signal:\s*(-?\d+)\s*dBm/);
+					if (ms) wwan_sig = int(ms[1]);
+				}
+			}
+
+			let relay_pid = false;
+			let fd = popen('pidof relayd 2>/dev/null');
+			if (fd) {
+				relay_pid = length(trim(fd.read('all'))) > 0;
+				fd.close();
+			}
+
+			let pon_netdev = get_gpon_netdev();
+			let gpon_vlan = '';
+			let mv = match(wan_dev, /^pon\d+\.(\d+)$/);
+			if (mv) gpon_vlan = mv[1];
+			else if (wan_dev == pon_netdev) gpon_vlan = '0';
+
+			let gpon_sn = first_str(ctx.get('g2425g-gpon', 'identity', 'serial')) || first_str(ctx.get('g2425g-gpon', 'identity', 'sn'));
+			let gpon_mac = first_str(ctx.get('network', 'wan', 'macaddr'));
+			let gpon_ploam = first_str(ctx.get('g2425g-gpon', 'identity', 'ploam_password')) || first_str(ctx.get('g2425g-gpon', 'identity', 'password'));
+			let gpon_hw_version = first_str(ctx.get('g2425g-gpon', 'identity', 'hw_version'));
+			let gpon_loid = first_str(ctx.get('g2425g-gpon', 'identity', 'loid'));
+			let gpon_oui = first_str(ctx.get('g2425g-gpon', 'identity', 'oui'));
+			let gpon_id_mode = (gpon_sn || gpon_mac || gpon_ploam || gpon_hw_version || gpon_loid || gpon_oui) ? 'clone' : 'native';
+			let gpon_preset = (gpon_vlan == '100' && wan_proto == 'pppoe') ? 'airtel'
+				: ((gpon_vlan == '128' && wan_proto == 'pppoe') ? 'bsnl'
+				: ((gpon_vlan == '1015' && wan_proto == 'dhcp') ? 'jio' : 'custom'));
+
+			let default_wan = length(valid_ports) > 0 ? valid_ports[length(valid_ports) - 1] : '';
+			let rep_band = (r2 && wwan_dev == r2) ? '2g' : '5g';
+
+			let led_st = null;
+			let lraw = readfile('/tmp/g2425g-led.json');
+			if (lraw) {
+				try {
+					let lj = json(lraw);
+					if (lj && lj.mode == mode && lj.state) led_st = lj;
+				} catch (e) {}
+			}
+			if (!led_st) led_st = compute_nokia_led(mode, has_xpon, gpon_raw, wan_st, wwan_st, relay_pid, wwan_ssid);
+
+			let sys_meta = get_system_meta();
+			let supg = check_sysupgrade_protected();
+			let update_repo = trim(first_str(ctx.get('system', '@system[0]', 'g2425g_update_repo'))) || 'dtechterminal/g2425g-openwrt';
+
+			function radio_ap_info(rname, ap_sec) {
+				let res = { chan: '', clients: 0 };
+				if (!rname || !ap_sec) return res;
+				let rinfo = ubus.call('network.wireless', 'status')?.[rname];
+				let ifname = '';
+				for (let iff in (rinfo?.interfaces || [])) {
+					if ((iff.section == ap_sec || iff?.config?.mode == 'ap') && iff.ifname) {
+						ifname = iff.ifname; break;
+					}
+				}
+				if (ifname && access(`/sys/class/net/${ifname}`)) {
+					let iwt = run_cmd(`iw dev ${sh_quote(ifname)} info 2>/dev/null`);
+					let mc = match(iwt, /channel\s+(\d+)/);
+					if (mc) res.chan = mc[1];
+					let stt = run_cmd(`iw dev ${sh_quote(ifname)} station dump 2>/dev/null`);
+					for (let ln in split(stt, '\n')) {
+						if (match(ln, /^Station\s+/)) res.clients++;
+					}
+				}
+				return res;
+			}
+			let ap2_live = radio_ap_info(r2, ap2_sec);
+			let ap5_live = radio_ap_info(r5, ap5_sec);
+
+			if (wwan_ssid) {
+				let curp = load_uplink_profiles();
+				if (!curp[`${rep_band}|${wwan_ssid}`]) {
+					save_uplink_profile(rep_band, wwan_ssid, wwan_enc, (sta_sec ? first_str(ctx.get('wireless', sta_sec, 'key')) : ''), first_str(ctx.get('wireless', wwan_dev, 'channel')) || 'auto', (sta_sec ? first_str(ctx.get('wireless', sta_sec, 'bssid')) : ''));
+					ensure_sysupgrade_protected();
+				}
+			}
+
+			let c_rel = read_nokia_release();
+			let data = {
+				board_model: detect_board_model(),
+				cortex_release: c_rel,
+				gpon_rx_power_dbm: gpon_raw?.rx_power_dbm ?? null,
+				mode: mode,
+				hostname: first_str(ctx.get('system', '@system[0]', 'hostname')) || detect_board_model(),
+				fw_desc: sys_meta.desc || 'OpenWrt',
+				fw_rev: sys_meta.rev,
+				kernel: sys_meta.kernel,
+				tmp_free_mb: sys_meta.tmp_free_mb,
+				sysupgrade_protected: supg.protected,
+				sysupgrade_total: supg.total,
+				updates_disabled: is_online_update_disabled(ctx),
+				update_repo: update_repo,
+				led_state: led_st.state || '',
+				led_color: led_st.color || '',
+				led_reason: led_st.reason || '',
+				led_map: led_st.leds || {},
+				internet_ok: (led_st.internet_ok == 1 || led_st.state == 'online'),
+				has_xpon: has_xpon,
+				xpon_state: xpon_st.registration_name || '',
+				xpon_carrier: xpon_st.carrier == 1,
+				xpon_los: xpon_st.los == 1,
+				gpon_netdev: pon_netdev,
+				gpon_preset: gpon_preset,
+				gpon_vlan: gpon_vlan,
+				gpon_id_mode: gpon_id_mode,
+				gpon_sn: gpon_sn,
+				gpon_mac: gpon_mac,
+				gpon_ploam: gpon_ploam,
+				gpon_hw_version: gpon_hw_version,
+				gpon_loid: gpon_loid,
+				gpon_oui: gpon_oui,
+				wan_mtu: first_str(ctx.get('network', 'wan', 'mtu')),
+				ports: read_port_status(ubus, valid_ports),
+				br_ports: br_ports,
+				wan_port: (wan_dev && match(wan_dev, /^lan\d+$/)) ? wan_dev : default_wan,
+				wan_proto: wan_proto || 'dhcp',
+				wan_ip: first_str(ctx.get('network', 'wan', 'ipaddr')),
+				wan_gw: first_str(ctx.get('network', 'wan', 'gateway')),
+				wan_dns: type(ctx.get('network', 'wan', 'dns')) == 'array' ? join(' ', ctx.get('network', 'wan', 'dns')) : first_str(ctx.get('network', 'wan', 'dns')),
+				pppoe_user: first_str(ctx.get('network', 'wan', 'username')),
+				wan_live_up: wan_st.up == true,
+				wan_live_ip: wan_ip_live,
+				lan_proto: lan_proto,
+				lan_ip: lan_ip,
+				lan_live_ip: lan_ip_live,
+				lan_gw: lan_gw,
+				lan_dns: type(lan_dns) == 'array' ? join(' ', lan_dns) : first_str(lan_dns),
+				rescue_ip: rescue_ip,
+				dhcp_ignore: dhcp_ignore,
+				rep_band: rep_band,
+				rep_ssid: wwan_ssid,
+				rep_enc: wwan_enc,
+				rep_bssid: (sta_sec ? first_str(ctx.get('wireless', sta_sec, 'bssid')) : ''),
+				rep_channel: wwan_dev ? (first_str(ctx.get('wireless', wwan_dev, 'channel')) || 'auto') : 'auto',
+				wwan_live_up: wwan_st.up == true,
+				wwan_live_ip: wwan_ip,
+				wwan_signal: wwan_sig,
+				relayd_running: relay_pid,
+				has_2g: !!r2,
+				has_5g: !!r5,
+				ap2_enabled: ap2_sec ? ((first_str(ctx.get('wireless', ap2_sec, 'disabled')) || '0') != '1') : false,
+				ap2_ssid: ap2_sec ? first_str(ctx.get('wireless', ap2_sec, 'ssid')) : '',
+				ap2_key: ap2_sec ? first_str(ctx.get('wireless', ap2_sec, 'key')) : '',
+				ap2_cfg_chan: r2 ? (first_str(ctx.get('wireless', r2, 'channel')) || 'auto') : 'auto',
+				ap2_htmode: r2 ? (first_str(ctx.get('wireless', r2, 'htmode')) || 'HT20') : 'HT20',
+				ap2_chan: ap2_live.chan,
+				ap2_clients: ap2_live.clients,
+				ap5_enabled: ap5_sec ? ((first_str(ctx.get('wireless', ap5_sec, 'disabled')) || '0') != '1') : false,
+				ap5_ssid: ap5_sec ? first_str(ctx.get('wireless', ap5_sec, 'ssid')) : '',
+				ap5_key: ap5_sec ? first_str(ctx.get('wireless', ap5_sec, 'key')) : '',
+				ap5_cfg_chan: r5 ? (first_str(ctx.get('wireless', r5, 'channel')) || '44') : '44',
+				ap5_htmode: r5 ? (first_str(ctx.get('wireless', r5, 'htmode')) || 'VHT80') : 'VHT80',
+				ap5_chan: ap5_live.chan,
+				ap5_clients: ap5_live.clients,
+				saved_uplinks: list_public_uplinks()
+			};
+
+			ubus.disconnect();
+			return data;
+		}
+	},
+
+	protect_sysupgrade: {
+		call: function() {
+			return ensure_sysupgrade_protected();
+		}
+	},
+
+	diagnostics: {
+		call: function() {
+			let rtxt = run_cmd('ip -4 route show default 2>/dev/null');
+			let gm = match(rtxt, /via\s+(\d+\.\d+\.\d+\.\d+)/);
+			let gw = gm ? gm[1] : '';
+			function ping_ms(host) {
+				if (!host) return null;
+				let p = run_cmd(`ping -c 2 -W 2 ${sh_quote(host)} 2>/dev/null`);
+				let m = match(p, /time[=<]([0-9.]+)\s*ms/);
+				return m ? (+m[1]) : null;
+			}
+			let gw_ms = ping_ms(gw);
+			let inet_ms = ping_ms('1.1.1.1');
+			let dns_out = run_cmd('nslookup -timeout=2 downloads.openwrt.org 2>/dev/null');
+			let dns_ok = index(dns_out, 'Address:') >= 0 || index(dns_out, 'Name:') >= 0;
+			let dns_svcs = [];
+			for (let fn in ['/tmp/resolv.conf.d/resolv.conf.auto', '/tmp/resolv.conf']) {
+				let r = readfile(fn) || '';
+				for (let ln in split(r, '\n')) {
+					let m = match(ln, /^nameserver\s+(\S+)/);
+					if (m && !(m[1] in dns_svcs)) push(dns_svcs, m[1]);
+				}
+			}
+			return {
+				default_gw: gw,
+				gw_ms: gw_ms,
+				inet_ms: inet_ms,
+				dns_ok: dns_ok,
+				dns_servers: dns_svcs
+			};
+		}
+	},
+
+	reconnect_wwan: {
+		call: function() {
+			system('(ifdown wwan >/dev/null 2>&1; sleep 1; ifup wwan >/dev/null 2>&1; [ -x /etc/init.d/relayd ] && /etc/init.d/relayd restart >/dev/null 2>&1; [ -x /etc/init.d/g2425g-leds ] && /etc/init.d/g2425g-leds restart >/dev/null 2>&1) >/dev/null 2>&1 &');
+			return { ok: true };
+		}
+	},
+
+	check_update: {
+		args: { repo: '' },
+		call: function(req) {
+			const ctx = cursor();
+			if (is_online_update_disabled(ctx)) {
+				return { ok: false, disabled: true, error: 'Online updates are disabled for this customized firmware build to prevent system crashes.' };
+			}
+			let repo = trim((req.args?.repo || '') + '');
+			if (repo && match(repo, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)) {
+				ctx.set('system', '@system[0]', 'g2425g_update_repo', repo);
+				ctx.commit('system');
+			} else {
+				repo = trim(first_str(ctx.get('system', '@system[0]', 'g2425g_update_repo'))) || 'dtechterminal/g2425g-openwrt';
+			}
+			let meta = get_system_meta();
+			let supg = check_sysupgrade_protected();
+			let api_url = `https://api.github.com/repos/${repo}/releases?per_page=5`;
+			let raw = run_cmd(`curl -fsSL --connect-timeout 6 --max-time 12 -A G2425G-Updater ${sh_quote(api_url)} 2>/dev/null`);
+			if (!raw) {
+				return { ok: false, error: 'Could not reach GitHub Releases API (check internet connectivity).', repo: repo, installed_desc: meta.desc, installed_rev: meta.rev, installed_kernel: meta.kernel, tmp_free_mb: meta.tmp_free_mb, sysupgrade_protected: supg.protected };
+			}
+			let rels = null;
+			try { rels = json(raw); } catch (e) {}
+			if (type(rels) != 'array' || !length(rels)) {
+				return { ok: false, error: 'No releases found for repository ' + repo, repo: repo };
+			}
+			let picked = null, asset_bin = null, asset_sha = null;
+			for (let r in rels) {
+				if (r.draft) continue;
+				let b = null, s = null;
+				for (let a in (r.assets || [])) {
+					let an = lc(a.name || '');
+					if (index(an, 'sysupgrade.bin') >= 0 && !b) b = a;
+					else if ((index(an, 'sha256') >= 0 || an == 'sha256sums') && !s) s = a;
+				}
+				if (b) { picked = r; asset_bin = b; asset_sha = s; break; }
+			}
+			if (!picked || !asset_bin) {
+				return { ok: false, error: 'No compatible *sysupgrade.bin asset found in recent releases of ' + repo, repo: repo };
+			}
+			let expected_sha = '';
+			if (asset_sha && asset_sha.browser_download_url && (asset_sha.size || 0) < 32768) {
+				let sraw = run_cmd(`curl -fsSL --connect-timeout 5 --max-time 10 -A G2425G-Updater ${sh_quote(asset_sha.browser_download_url)} 2>/dev/null`);
+				for (let ln in split(sraw, '\n')) {
+					let ms = match(ln, /^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+					if (ms && trim(ms[2]) == asset_bin.name) {
+						expected_sha = lc(ms[1]);
+						break;
+					}
+				}
+			}
+			let c_rel = read_nokia_release();
+			let is_dev_bmt = (index(meta.desc || '', 'dev-') >= 0) || (index(c_rel, 'dev-') >= 0);
+			let loc_ep = parse_build_epoch(meta.build_date);
+			let rem_ep = parse_iso_epoch(picked.published_at || '');
+			let size_mb = sprintf('%.2f', (asset_bin.size || 0) / 1048576.0);
+			// Compare build timestamp (allowing 48h tolerance around tag release vs compile date)
+			let update_avail = (rem_ep > 0 && loc_ep > 0) ? (rem_ep > (loc_ep + 100000000)) : false;
+			if (!update_avail && meta.rev && picked.tag_name && index(picked.body || '', meta.rev) < 0 && index(picked.name || '', meta.rev) < 0 && rem_ep > (loc_ep + 200000000)) {
+				update_avail = true;
+			}
+			return {
+				ok: true,
+				repo: repo,
+				installed_desc: meta.desc,
+				installed_rev: meta.rev,
+				installed_kernel: meta.kernel,
+				installed_build: meta.build_date,
+				tmp_free_mb: meta.tmp_free_mb,
+				sysupgrade_protected: supg.protected,
+				latest_tag: picked.tag_name || '',
+				latest_name: picked.name || picked.tag_name || '',
+				published_at: picked.published_at || '',
+				prerelease: !!picked.prerelease,
+				body: substr(picked.body || '', 0, 1200),
+				asset_name: asset_bin.name || '',
+				asset_url: asset_bin.browser_download_url || '',
+				asset_size_mb: size_mb,
+				expected_sha256: expected_sha,
+				update_available: is_dev_bmt ? false : update_avail,
+				dev_build_note: is_dev_bmt ? 'Custom BMT dev build detected — only install BMT-enabled builds from your fork or PR #52+.' : ''
+			};
+		}
+	},
+
+	online_upgrade: {
+		args: { url: '', expected_sha256: '', keep_settings: true, dry_run: false },
+		call: function(req) {
+			if (is_online_update_disabled(cursor())) {
+				return { ok: false, disabled: true, error: 'Online updates are disabled for this customized firmware build to prevent system crashes.' };
+			}
+			let a = req.args || {};
+			let url = trim((a.url || '') + '');
+			let exp_sha = lc(trim((a.expected_sha256 || '') + ''));
+			let keep = (a.keep_settings != false);
+			let dry_run = (a.dry_run == true);
+
+			if (substr(url, 0, 8) != 'https://' || length(url) < 12 || match(url, /[ \t\r\n'"\\]/))
+				return { ok: false, error: 'Upgrade URL must be a valid https:// download link' };
+
+			let meta = get_system_meta();
+			if (meta.tmp_free_mb < 48)
+				return { ok: false, error: `Insufficient /tmp RAM (${meta.tmp_free_mb} MB free; need >= 48 MB)` };
+
+			let img_path = '/tmp/g2425g-sysupgrade.bin';
+			system(`rm -f ${img_path}`);
+			let dl_cmd = `curl -fSL --connect-timeout 10 --max-time 180 -A G2425G-Updater -o ${img_path} ${sh_quote(url)} 2>&1`;
+			let rc_dl = system(dl_cmd);
+			if (rc_dl != 0 || !access(img_path)) {
+				system(`rm -f ${img_path}`);
+				return { ok: false, error: 'Failed downloading firmware image from ' + url };
+			}
+
+			let actual_sha = lc(trim(split(run_cmd(`sha256sum ${img_path} 2>/dev/null`), /\s+/)[0] || ''));
+			if (exp_sha && length(exp_sha) == 64 && actual_sha != exp_sha) {
+				system(`rm -f ${img_path}`);
+				return { ok: false, error: `SHA-256 mismatch (expected ${exp_sha}, got ${actual_sha})` };
+			}
+
+			let t_out = trim(run_cmd(`sysupgrade -T ${img_path} 2>&1`));
+			let t_rc = system(`sysupgrade -T ${img_path} >/dev/null 2>&1`);
+			if (t_rc != 0) {
+				system(`rm -f ${img_path}`);
+				return { ok: false, error: 'Image validation (sysupgrade -T) failed: ' + (t_out || 'incompatible firmware') };
+			}
+
+			let st_sz = trim(run_cmd(`wc -c < ${img_path} 2>/dev/null`));
+			if (keep) ensure_sysupgrade_protected();
+
+			if (dry_run) {
+				system(`rm -f ${img_path}`);
+				return {
+					ok: true,
+					dry_run: true,
+					sha256: actual_sha,
+					sha256_matched: exp_sha ? (actual_sha == exp_sha) : true,
+					image_valid: true,
+					bytes: int(st_sz)
+				};
+			}
+
+			let kflag = keep ? '' : '-n ';
+			system(`(sleep 2; sysupgrade ${kflag}${img_path}) >/tmp/g2425g_sysupgrade.log 2>&1 &`);
+			return {
+				ok: true,
+				dry_run: false,
+				flashing: true,
+				sha256: actual_sha,
+				keep_settings: keep,
+				bytes: int(st_sz)
+			};
+		}
+	},
+
+	usage: {
+		args: { period: '', focus_mac: '' },
+		call: function(req) {
+			const ctx = cursor();
+			const ubus = connect();
+			let clk = clock(true);
+			let ts_ms = clk[0] * 1000 + int(clk[1] / 1000000);
+			let up_txt = trim(readfile('/proc/uptime') || '0');
+			let up_parts = split(up_txt, /\s+/);
+			let uptime_s = int(up_parts[0] || '0');
+
+			let valid_ports = discover_lan_ports(ctx);
+			let radios = discover_radios(ctx);
+			let r2 = radios['2g']?.name;
+			let r5 = radios['5g']?.name;
+
+			let wan_dev = first_str(ctx.get('network', 'wan', 'device'));
+			let relay_sec = find_relay_sec(ctx);
+			let relay_proto = relay_sec ? first_str(ctx.get('network', relay_sec, 'proto')) : '';
+			let sta_sec = find_sta_sec(ctx);
+			let wwan_ssid = sta_sec ? first_str(ctx.get('wireless', sta_sec, 'ssid')) : '';
+			let wwan_disabled = sta_sec ? first_str(ctx.get('wireless', sta_sec, 'disabled')) : '';
+			let dhcp_ignore = first_str(ctx.get('dhcp', 'lan', 'ignore'));
+
+			let wwan_st = ubus.call('network.interface.wwan', 'status') || {};
+			let wan_st = ubus.call('network.interface.wan', 'status') || {};
+			let lan_st = ubus.call('network.interface.lan', 'status') || {};
+
+			let mode = 'ap_bridge';
+			if (wwan_ssid && wwan_disabled != '1' && (wwan_st.up == true || wan_st.up != true)) mode = (relay_proto == 'relay') ? 'repeater_relayd' : 'repeater_wwan';
+			else if (wan_dev && match(wan_dev, /^pon/)) mode = 'gpon';
+			else if (wan_dev && match(wan_dev, /^lan/)) mode = 'router';
+			else if (dhcp_ignore != '1') mode = 'router';
+			let wwan_ip = (type(wwan_st['ipv4-address']) == 'array' && length(wwan_st['ipv4-address']) > 0) ? wwan_st['ipv4-address'][0].address : '';
+			let wan_ip = (type(wan_st['ipv4-address']) == 'array' && length(wan_st['ipv4-address']) > 0) ? wan_st['ipv4-address'][0].address : '';
+			let lan_ip = (type(lan_st['ipv4-address']) == 'array' && length(lan_st['ipv4-address']) > 0) ? lan_st['ipv4-address'][0].address : '';
+
+			let self_ips = { '127.0.0.1': true };
+			if (lan_ip) self_ips[lan_ip] = true;
+			if (wan_ip) self_ips[wan_ip] = true;
+			if (wwan_ip) self_ips[wwan_ip] = true;
+
+			let self_macs = discover_self_macs();
+			let hosts = collect_host_metadata(ctx);
+			let mac_port = parse_bridge_mac_ports('br-lan');
+			let bridge_gw_port = (mode == 'ap_bridge') ? detect_gateway_port(mac_port) : '';
+
+			let net_devs = parse_net_dev();
+			let iw_devs = parse_iw_devices();
+			let ap_stations = {};
+			let uplink_wifi = null;
+			for (let ifn in keys(iw_devs)) {
+				let info = iw_devs[ifn];
+				let sts = parse_iw_stations(ifn);
+				if ((info.type == 'managed' || info.type == 'sta') && length(sts) > 0) {
+					let st = sts[0];
+					uplink_wifi = {
+						iface: ifn,
+						ssid: info.ssid,
+						band: info.band || '5g',
+						bssid: uc(st.mac),
+						signal_dbm: st.signal,
+						tx_mbps: st.tx_mbps,
+						rx_mbps: st.rx_mbps,
+						expected_mbps: st.expected_mbps,
+						rx_bytes: st.rx_bytes,
+						tx_bytes: st.tx_bytes
+					};
+				} else if (info.type == 'ap') {
+					for (let st in sts) {
+						st.iface = ifn;
+						st.band = info.band || '2g';
+						st.ssid = info.ssid;
+						ap_stations[st.mac] = st;
+					}
+				}
+			}
+
+			let prev = null;
+			let prev_raw = readfile('/tmp/g2425g_usage_prev.json');
+			if (prev_raw) {
+				try { prev = json(prev_raw); } catch (e) {}
+			}
+			let dt_s = (prev && prev.ts_ms && ts_ms > prev.ts_ms) ? ((ts_ms - prev.ts_ms) / 1000.0) : 0;
+			if (dt_s < 0.2) dt_s = 0;
+
+			// Per-interface telemetry & speed
+			let uplink_iface = '';
+			if (mode == 'gpon') uplink_iface = wan_dev || 'pon0';
+			else if (mode == 'router') uplink_iface = wan_dev || '';
+			else if (mode == 'repeater_wwan' || mode == 'repeater_relayd') {
+				uplink_iface = wwan_st.l3_device || wwan_st.device || (uplink_wifi ? uplink_wifi.iface : '');
+			} else if (mode == 'ap_bridge') {
+				uplink_iface = bridge_gw_port || 'br-lan';
+			}
+
+			let dev_status_ubus = ubus.call('network.device', 'status') || {};
+			let ifaces_list = [];
+			let prev_ifs = prev?.ifaces || {};
+			let next_ifs = {};
+
+			let ordered_ifs = [];
+			let seen_if = {};
+			if (uplink_iface && net_devs[uplink_iface]) { push(ordered_ifs, uplink_iface); seen_if[uplink_iface] = true; }
+			for (let p in valid_ports) { if (net_devs[p] && !seen_if[p]) { push(ordered_ifs, p); seen_if[p] = true; } }
+			for (let n in keys(iw_devs)) { if (net_devs[n] && !seen_if[n]) { push(ordered_ifs, n); seen_if[n] = true; } }
+			if (net_devs['br-lan'] && !seen_if['br-lan']) { push(ordered_ifs, 'br-lan'); seen_if['br-lan'] = true; }
+			let rest_ifs = keys(net_devs);
+			sort(rest_ifs);
+			for (let n in rest_ifs) {
+				if (!seen_if[n] && n != 'eth0') { push(ordered_ifs, n); seen_if[n] = true; }
+			}
+			if (net_devs['eth0'] && !seen_if['eth0']) { push(ordered_ifs, 'eth0'); seen_if['eth0'] = true; }
+
+			for (let n in ordered_ifs) {
+				let cur = net_devs[n];
+				next_ifs[n] = [ cur.rx_bytes, cur.tx_bytes ];
+				let rx_bps = 0, tx_bps = 0;
+				if (dt_s > 0 && prev_ifs[n]) {
+					let drx = cur.rx_bytes - prev_ifs[n][0];
+					let dtx = cur.tx_bytes - prev_ifs[n][1];
+					if (drx > 0) rx_bps = int(drx / dt_s);
+					if (dtx > 0) tx_bps = int(dtx / dt_s);
+				}
+				let sp = trim(readfile(`/sys/class/net/${n}/speed`) || '');
+				let dup = trim(readfile(`/sys/class/net/${n}/duplex`) || '');
+				let du = dev_status_ubus[n] || {};
+				let is_up = (du.carrier == true) || (trim(readfile(`/sys/class/net/${n}/operstate`) || '') == 'up');
+				let speed_str = (is_up && sp && int(sp) > 0) ? `${sp}M ${dup == 'full' ? 'FD' : ''}` : '';
+
+				let role = 'Interface', label = n;
+				if (n == uplink_iface) {
+					if (mode == 'gpon') { role = 'Fiber WAN'; label = `Fiber (${n})`; }
+					else if (mode == 'router') { role = 'WAN Uplink'; label = `${uc(n)} WAN`; }
+					else if (mode == 'ap_bridge') { role = 'Bridge Uplink'; label = `${uc(n)} Uplink`; }
+					else { role = 'Wi-Fi Uplink'; label = `STA (${iw_devs[n]?.ssid || n})`; }
+				} else if (match(n, /^lan\d+$/)) {
+					role = 'LAN Port'; label = uc(n);
+				} else if (iw_devs[n]) {
+					let iw = iw_devs[n];
+					if (iw.type == 'managed' || iw.type == 'sta') { role = 'Wi-Fi Uplink'; label = `${uc(iw.band || '5g')} STA`; }
+					else { role = `${uc(iw.band || '2g')} AP`; label = iw.ssid ? `${uc(iw.band || '')} (${iw.ssid})` : n; }
+				} else if (n == 'br-lan') {
+					role = 'LAN Bridge'; label = 'br-lan';
+				} else if (match(n, /^pon/)) {
+					role = 'Optical PHY'; label = n;
+				} else if (n == 'eth0') {
+					role = 'Switch CPU'; label = 'eth0';
+				}
+
+				if (n == uplink_iface && uplink_wifi && !speed_str && uplink_wifi.tx_mbps > 0) {
+					speed_str = sprintf('%.0fM PHY', uplink_wifi.tx_mbps);
+					is_up = true;
+				}
+
+				push(ifaces_list, {
+					name: n,
+					role: role,
+					label: label,
+					up: is_up,
+					speed: trim(speed_str),
+					rx_bytes: cur.rx_bytes,
+					tx_bytes: cur.tx_bytes,
+					rx_bps: rx_bps,
+					tx_bps: tx_bps,
+					rx_pkts: cur.rx_pkts,
+					tx_pkts: cur.tx_pkts,
+					rx_errs: cur.rx_errs + cur.rx_drop,
+					tx_errs: cur.tx_errs + cur.tx_drop
+				});
+			}
+
+			// Count how many non-self MACs sit on each wired br-lan port
+			let port_mac_cnt = {};
+			for (let mc in keys(mac_port)) {
+				if (self_macs[mc]) continue;
+				let p = mac_port[mc].iface;
+				port_mac_cnt[p] = (port_mac_cnt[p] || 0) + 1;
+			}
+
+			// Conntrack active flows + delta bps per client IP
+			let ct = parse_conntrack_flows(hosts.ip_mac, self_ips);
+			let ct_bps_ip = {};
+			let prev_flows = prev?.flows || {};
+			let has_prev = (prev != null && dt_s > 0);
+			if (has_prev) {
+				for (let fk in keys(ct.flows)) {
+					let f = ct.flows[fk];
+					let lip = f[0], crx = f[1], ctx_b = f[2];
+					let drx = 0, dtx = 0;
+					if (prev_flows[fk]) {
+						drx = crx - prev_flows[fk][1];
+						dtx = ctx_b - prev_flows[fk][2];
+					} else {
+						drx = crx;
+						dtx = ctx_b;
+					}
+					if (drx > 0 || dtx > 0) {
+						if (!ct_bps_ip[lip]) ct_bps_ip[lip] = { rx: 0, tx: 0 };
+						if (drx > 0) ct_bps_ip[lip].rx += drx;
+						if (dtx > 0) ct_bps_ip[lip].tx += dtx;
+					}
+				}
+			}
+
+			// Read historical nlbw data
+			let req_period = trim((req.args?.period || '') + '');
+			let nlbw_periods = read_nlbw_periods(ctx);
+			let nlbw = read_nlbw_data(req_period);
+			let col = {};
+			for (let i = 0; i < length(nlbw.columns); i++) col[nlbw.columns[i]] = i;
+
+			let nlbw_by_mac = {};
+			let apps_global = {};
+			for (let row in (nlbw.data || [])) {
+				let mac = lc(row[col.mac] || '');
+				let ip = row[col.ip] || '';
+				if (!mac || mac == '00:00:00:00:00:00') {
+					if (hosts.ip_mac[ip]) mac = hosts.ip_mac[ip];
+					else continue;
+				}
+				let rx = int(row[col.rx_bytes] || 0);
+				let tx = int(row[col.tx_bytes] || 0);
+				let conns = int(row[col.conns] || 0);
+				let l7 = row[col.layer7] || row[col.proto] || 'Other';
+
+				if (!nlbw_by_mac[mac]) {
+					nlbw_by_mac[mac] = { ip: ip, rx: 0, tx: 0, conns: 0, apps: {} };
+				}
+				if (ip && index(ip, ':') < 0 && !nlbw_by_mac[mac].ip) nlbw_by_mac[mac].ip = ip;
+				nlbw_by_mac[mac].rx += rx;
+				nlbw_by_mac[mac].tx += tx;
+				nlbw_by_mac[mac].conns += conns;
+				if (!nlbw_by_mac[mac].apps[l7]) nlbw_by_mac[mac].apps[l7] = { rx: 0, tx: 0, conns: 0 };
+				nlbw_by_mac[mac].apps[l7].rx += rx;
+				nlbw_by_mac[mac].apps[l7].tx += tx;
+				nlbw_by_mac[mac].apps[l7].conns += conns;
+
+				if (!self_macs[mac]) {
+					if (!apps_global[l7]) apps_global[l7] = { name: l7, rx_bytes: 0, tx_bytes: 0, conns: 0 };
+					apps_global[l7].rx_bytes += rx;
+					apps_global[l7].tx_bytes += tx;
+					apps_global[l7].conns += conns;
+				}
+			}
+
+			// Collect union of all device MACs (AP stations, bridge table, nlbw, DHCP, neighbors, saved controls, static leases)
+			let ctrl_store = load_device_controls();
+			let ctrl_devs = ctrl_store?.devices || {};
+			let now_p = get_now_epoch_parts();
+			let static_leases = load_static_leases(ctx);
+			let drop_map = {};
+			let cstate_raw0 = readfile('/var/run/g2425g_controls_state.json');
+			if (cstate_raw0 && index(cstate_raw0, '"has_nft": true') >= 0) {
+				drop_map = read_ctrl_drop_map();
+			}
+
+			let all_macs = {};
+			for (let m in keys(ap_stations)) all_macs[m] = true;
+			for (let m in keys(mac_port)) all_macs[m] = true;
+			for (let m in keys(nlbw_by_mac)) all_macs[m] = true;
+			for (let m in keys(hosts.mac_ipv4)) all_macs[m] = true;
+			for (let m in keys(hosts.mac_neigh_st)) all_macs[m] = true;
+			for (let m in keys(ctrl_devs)) all_macs[lc(m)] = true;
+			for (let m in keys(static_leases)) all_macs[lc(m)] = true;
+
+			let ctrl_summary = { blocked: 0, paused: 0, internet_off: 0, limited: 0, high_prio: 0, low_prio: 0, scheduled: 0, reserved: 0, quota: 0, isolated: 0, filtered: 0, total_dropped_pkts: 0, offload_paused: false, shaping_active: false };
+
+			let prev_sta = prev?.sta || {};
+			let next_sta = {};
+			let devices = [];
+
+			// Map iface name -> live speed entry for fallback in bridge/relayd mode
+			let if_map = {};
+			for (let it in ifaces_list) if_map[it.name] = it;
+
+			for (let mac in keys(all_macs)) {
+				if (!mac || mac == '00:00:00:00:00:00' || mac == 'ff:ff:ff:ff:ff:ff') continue;
+				let is_self = !!self_macs[mac];
+				let nb = nlbw_by_mac[mac];
+				let sta = ap_stations[mac];
+				let mp = mac_port[mac];
+				let neigh = hosts.mac_neigh_st[mac];
+
+				let ip = hosts.mac_ipv4[mac] || (nb ? nb.ip : '') || '';
+				if (self_ips[ip]) is_self = true;
+				if (!sta && !mp && neigh && uplink_iface && neigh.dev == uplink_iface) continue;
+				let ipv6 = hosts.mac_ipv6[mac] || '';
+				let hostname = hosts.mac_host[mac] || (is_self ? (first_str(ctx.get('system', '@system[0]', 'hostname')) || detect_board_model()) : '') || ip || uc(mac);
+
+				let conn_type = 'offline';
+				let port_label = 'Offline';
+				let link_info = '';
+				let online = false;
+
+				if (sta) {
+					online = true;
+					conn_type = (sta.band == '5g') ? 'wifi5' : 'wifi2';
+					port_label = (sta.band == '5g') ? '5G Wi-Fi' : '2.4G Wi-Fi';
+					link_info = `${sta.signal != null ? sta.signal + ' dBm' : ''}${sta.tx_mbps > 0 ? sprintf(' • %.0fM', sta.tx_mbps) : ''}`;
+				} else if (mp && if_map[mp.iface]) {
+					let ife = if_map[mp.iface];
+					if (match(mp.iface, /^lan\d+$/)) {
+						online = ife.up;
+						conn_type = 'wired';
+						port_label = uc(mp.iface);
+						link_info = ife.speed || (ife.up ? 'Connected' : 'Down');
+					} else if (iw_devs[mp.iface]) {
+						let band = iw_devs[mp.iface].band || '2g';
+						online = true;
+						conn_type = (band == '5g') ? 'wifi5' : 'wifi2';
+						port_label = (band == '5g') ? '5G Wi-Fi' : '2.4G Wi-Fi';
+						link_info = 'Associated';
+					}
+				} else if (neigh && (neigh.state == 'REACHABLE' || neigh.state == 'DELAY' || neigh.state == 'STALE')) {
+					online = (neigh.state != 'STALE');
+					conn_type = match(neigh.dev || '', /^phy/) ? 'wifi5' : 'wired';
+					port_label = neigh.dev || 'LAN';
+					link_info = neigh.state;
+				}
+
+				// Note: AP perspective: sta.tx_bytes = router->client (client RX / Download), sta.rx_bytes = client->router (client TX / Upload)
+				let sta_dl = sta ? sta.tx_bytes : 0;
+				let sta_ul = sta ? sta.rx_bytes : 0;
+				if (sta) next_sta[mac] = [ sta_dl, sta_ul ];
+
+				let ct_entry = ip ? ct.by_ip[ip] : null;
+				let ct_dl = ct_entry ? ct_entry.rx : 0;
+				let ct_ul = ct_entry ? ct_entry.tx : 0;
+
+				let hist_rx = nb ? nb.rx : 0;
+				let hist_tx = nb ? nb.tx : 0;
+				let hist_conns = nb ? nb.conns : 0;
+
+				let sess_rx = sta ? sta_dl : ct_dl;
+				let sess_tx = sta ? sta_ul : ct_ul;
+
+				// For single-device wired port in L2 bridge/relayd, port counters capture non-NAT traffic too
+				let wired_if = (mp && match(mp.iface, /^lan\d+$/)) ? if_map[mp.iface] : null;
+				if (wired_if && (port_mac_cnt[mp.iface] || 0) == 1) {
+					// On router switch port lanX: switch TX -> client Download, switch RX -> client Upload
+					if (wired_if.tx_bytes > sess_rx) sess_rx = wired_if.tx_bytes;
+					if (wired_if.rx_bytes > sess_tx) sess_tx = wired_if.rx_bytes;
+				}
+
+				let rx_bps = 0, tx_bps = 0;
+				if (sta && dt_s > 0 && prev_sta[mac]) {
+					let drx = sta_dl - prev_sta[mac][0];
+					let dtx = sta_ul - prev_sta[mac][1];
+					if (drx > 0) rx_bps = int(drx / dt_s);
+					if (dtx > 0) tx_bps = int(dtx / dt_s);
+				} else if (ip && ct_bps_ip[ip] && dt_s > 0) {
+					rx_bps = int(ct_bps_ip[ip].rx / dt_s);
+					tx_bps = int(ct_bps_ip[ip].tx / dt_s);
+				}
+				if (rx_bps == 0 && tx_bps == 0 && wired_if && (port_mac_cnt[mp.iface] || 0) == 1) {
+					rx_bps = wired_if.tx_bps;
+					tx_bps = wired_if.rx_bps;
+				}
+
+				let top_apps = [];
+				if (nb && nb.apps) {
+					for (let ak in keys(nb.apps)) {
+						push(top_apps, {
+							name: ak,
+							rx: nb.apps[ak].rx,
+							tx: nb.apps[ak].tx,
+							conns: nb.apps[ak].conns
+						});
+					}
+					sort(top_apps, (a, b) => (b.rx + b.tx) - (a.rx + a.tx));
+					if (length(top_apps) > 25) splice(top_apps, 25);
+				}
+
+				let cons_rx = (hist_rx > sess_rx) ? hist_rx : sess_rx;
+				let cons_tx = (hist_tx > sess_tx) ? hist_tx : sess_tx;
+
+				let cview = build_ctrl_view(ctrl_devs[mac], now_p, drop_map[mac]);
+				let gwb_ex_arr = (type(ctrl_store?.global_www_block?.exempt_macs) == 'array') ? ctrl_store.global_www_block.exempt_macs : [];
+				let is_gwb_ex = false;
+				for (let em in gwb_ex_arr) {
+					if (lc(trim((em || '') + '')) == mac) { is_gwb_ex = true; break; }
+				}
+				cview.www_exempt = is_gwb_ex;
+				if (is_gwb_ex) cview.has_any = true;
+				let gsl_ex_arr = (type(ctrl_store?.global_speed_limit?.exempt_macs) == 'array') ? ctrl_store.global_speed_limit.exempt_macs : [];
+				let is_gsl_ex = false;
+				for (let em in gsl_ex_arr) {
+					if (lc(trim((em || '') + '')) == mac) { is_gsl_ex = true; break; }
+				}
+				cview.speed_exempt = is_gsl_ex;
+				if (is_gsl_ex) cview.has_any = true;
+				let slease = static_leases[mac] || null;
+				if (!is_self) {
+					if (cview.blocked) ctrl_summary.blocked++;
+					if (cview.paused) ctrl_summary.paused++;
+					if (cview.internet_off) ctrl_summary.internet_off++;
+					if (cview.down_kbps > 0 || cview.up_kbps > 0) ctrl_summary.limited++;
+					if (cview.priority == 'high') ctrl_summary.high_prio++;
+					if (cview.priority == 'low') ctrl_summary.low_prio++;
+					if (cview.schedule?.enabled) ctrl_summary.scheduled++;
+					if (cview.quota_mb > 0) ctrl_summary.quota++;
+					if (cview.lan_isolated) ctrl_summary.isolated++;
+					if (cview.force_dns || cview.block_quic || cview.block_p2p || cview.web_only || length(cview.blocked_ports || '') > 0) ctrl_summary.filtered++;
+					ctrl_summary.total_dropped_pkts += cview.dropped_pkts;
+					if (slease) ctrl_summary.reserved++;
+				}
+
+				push(devices, {
+					mac: uc(mac),
+					ip: ip || (slease ? slease.ip : ''),
+					ipv6: ipv6,
+					hostname: hostname,
+					has_alias: !!hosts.mac_alias[mac],
+					is_self: is_self,
+					is_reserved: !!slease,
+					reserved_ip: slease ? slease.ip : '',
+					reserved_name: slease ? slease.name : '',
+					control: cview,
+					online: online,
+					conn_type: conn_type,
+					port: port_label,
+					link_info: trim(link_info),
+					signal_dbm: sta ? sta.signal : null,
+					phy_tx_mbps: sta ? sta.tx_mbps : 0,
+					phy_rx_mbps: sta ? sta.rx_mbps : 0,
+					expected_mbps: sta ? sta.expected_mbps : 0,
+					tx_retries: sta ? sta.tx_retries : 0,
+					tx_failed: sta ? sta.tx_failed : 0,
+					inactive_ms: sta ? sta.inactive_ms : 0,
+					connected_s: sta ? sta.connected_s : 0,
+					conns: ct_entry ? ct_entry.conns : hist_conns,
+					hist_rx_bytes: hist_rx,
+					hist_tx_bytes: hist_tx,
+					session_rx_bytes: sess_rx,
+					session_tx_bytes: sess_tx,
+					rx_bytes: cons_rx,
+					tx_bytes: cons_tx,
+					rx_bps: rx_bps,
+					tx_bps: tx_bps,
+					top_apps: top_apps,
+					lease_exp: hosts.mac_lease_exp[mac] || 0
+				});
+			}
+
+			sort(devices, (a, b) => {
+				if (a.is_self != b.is_self) return a.is_self ? 1 : -1;
+				return (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes);
+			});
+
+			let protocols = [];
+			for (let pk in keys(apps_global)) push(protocols, apps_global[pk]);
+			sort(protocols, (a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
+			if (length(protocols) > 16) splice(protocols, 16);
+
+			// Save bounded state cache to tmpfs for next exact rate delta (max ~150 heaviest ct flows)
+			let flow_keys = keys(ct.flows);
+			let saved_flows = {};
+			if (length(flow_keys) > 200) {
+				sort(flow_keys, (a, b) => (ct.flows[b][1] + ct.flows[b][2]) - (ct.flows[a][1] + ct.flows[a][2]));
+				for (let i = 0; i < 200; i++) saved_flows[flow_keys[i]] = ct.flows[flow_keys[i]];
+			} else {
+				saved_flows = ct.flows;
+			}
+			writefile('/tmp/g2425g_usage_prev.json', sprintf('%J', {
+				ts_ms: ts_ms,
+				ifaces: next_ifs,
+				sta: next_sta,
+				flows: saved_flows
+			}));
+
+			let up_entry = uplink_iface ? if_map[uplink_iface] : null;
+			// Note for bridge_ap where uplink is a switch port lanX: switch port TX -> went to upstream router (Upload); RX -> came from upstream router (Download)
+			let up_rx_b = up_entry ? up_entry.rx_bytes : 0;
+			let up_tx_b = up_entry ? up_entry.tx_bytes : 0;
+			let up_rx_s = up_entry ? up_entry.rx_bps : 0;
+			let up_tx_s = up_entry ? up_entry.tx_bps : 0;
+
+			let nlbw_refresh = trim(first_str(ctx.get('nlbwmon', '@nlbwmon[0]', 'refresh_interval'))) || '30s';
+			let nlbw_commit = trim(first_str(ctx.get('nlbwmon', '@nlbwmon[0]', 'commit_interval'))) || '24h';
+			let health = read_sys_health();
+
+			let focus_mac = lc(trim((req.args?.focus_mac || '') + ''));
+			let focus_flows = null;
+			if (focus_mac && match(focus_mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) {
+				let fip = hosts.mac_ipv4[focus_mac] || (nlbw_by_mac[focus_mac] ? nlbw_by_mac[focus_mac].ip : '') || '';
+				focus_flows = read_device_conntrack_flows(fip, hosts.mac_ipv6[focus_mac] || '');
+			}
+
+			let cstate_raw = readfile('/var/run/g2425g_controls_state.json');
+			if (cstate_raw) {
+				try {
+					let cs = json(cstate_raw);
+					ctrl_summary.offload_paused = !!cs?.offload_paused;
+					ctrl_summary.shaping_active = !!cs?.has_shaping;
+				} catch (e) {}
+			}
+
+			ubus.disconnect();
+			return {
+				ts_ms: ts_ms,
+				uptime_s: uptime_s,
+				load_1m: health.load_1m,
+				mem_total_kb: health.mem_total_kb,
+				mem_avail_kb: health.mem_avail_kb,
+				mode: mode,
+				uplink_iface: uplink_iface,
+				uplink_summary: {
+					iface: uplink_iface,
+					label: up_entry ? up_entry.label : (uplink_iface || 'None'),
+					rx_bytes: up_rx_b,
+					tx_bytes: up_tx_b,
+					rx_bps: up_rx_s,
+					tx_bps: up_tx_s,
+					wifi: uplink_wifi
+				},
+				lan_ip: lan_ip,
+				wan_ip: wan_ip || wwan_ip,
+				total_conntrack: ct.total_ct,
+				nlbw_periods: nlbw_periods,
+				nlbw_refresh: nlbw_refresh,
+				nlbw_commit: nlbw_commit,
+				controls_summary: ctrl_summary,
+				dns_block: {
+					categories: (type(ctrl_store?.dns_block?.categories) == 'array') ? ctrl_store.dns_block.categories : [],
+					domains: (type(ctrl_store?.dns_block?.domains) == 'array') ? ctrl_store.dns_block.domains : []
+				},
+				global_www_block: get_global_www_view(ctrl_store, drop_map),
+				global_speed_limit: get_global_speed_view(ctrl_store),
+				interfaces: ifaces_list,
+				devices: devices,
+				protocols: protocols,
+				focus_flows: focus_flows
+			};
+		}
+	},
+
+	usage_detail: {
+		args: { mac: '', ip: '', period: '' },
+		call: function(req) {
+			const ctx = cursor();
+			let mac = lc(trim((req.args?.mac || '') + ''));
+			let ip = trim((req.args?.ip || '') + '');
+			let period = trim((req.args?.period || '') + '');
+			let hosts = collect_host_metadata(ctx);
+			if (!ip && mac && hosts.mac_ipv4[mac]) ip = hosts.mac_ipv4[mac];
+			let ipv6 = mac ? (hosts.mac_ipv6[mac] || '') : '';
+
+			let iw_devs = parse_iw_devices();
+			let wifi_stat = null;
+			if (mac) {
+				for (let ifn in keys(iw_devs)) {
+					if (iw_devs[ifn].type != 'ap') continue;
+					for (let st in parse_iw_stations(ifn)) {
+						if (st.mac == mac) {
+							wifi_stat = st;
+							wifi_stat.band = iw_devs[ifn].band;
+							wifi_stat.ssid = iw_devs[ifn].ssid;
+							wifi_stat.iface = ifn;
+							break;
+						}
+					}
+					if (wifi_stat) break;
+				}
+			}
+
+			let nlbw = read_nlbw_data(period);
+			let col = {};
+			for (let i = 0; i < length(nlbw.columns); i++) col[nlbw.columns[i]] = i;
+			let apps = [];
+			for (let row in (nlbw.data || [])) {
+				let rmac = lc(row[col.mac] || '');
+				let rip = row[col.ip] || '';
+				if ((mac && rmac == mac) || (ip && rip == ip)) {
+					push(apps, {
+						proto: row[col.proto] || '',
+						port: int(row[col.port] || 0),
+						layer7: row[col.layer7] || row[col.proto] || 'Other',
+						conns: int(row[col.conns] || 0),
+						rx_bytes: int(row[col.rx_bytes] || 0),
+						tx_bytes: int(row[col.tx_bytes] || 0)
+					});
+				}
+			}
+			sort(apps, (a, b) => (b.rx_bytes + b.tx_bytes) - (a.rx_bytes + a.tx_bytes));
+			if (length(apps) > 30) splice(apps, 30);
+
+			let flows = read_device_conntrack_flows(ip, ipv6);
+
+			return {
+				mac: uc(mac),
+				ip: ip,
+				ipv6: ipv6,
+				hostname: hosts.mac_host[mac] || ip || uc(mac),
+				wifi: wifi_stat,
+				apps: apps,
+				flows: flows
+			};
+		}
+	},
+
+	usage_action: {
+		args: { action: '', value: '' },
+		call: function(req) {
+			let act = trim((req.args?.action || '') + '');
+			let val = trim((req.args?.value || '') + '');
+			if (act == 'commit') {
+				system('/usr/sbin/nlbw -c commit >/dev/null 2>&1');
+				return { ok: true, message: 'Flushed live traffic counters into nlbwmon database.' };
+			} else if (act == 'set_refresh') {
+				if (!(val in ['5s', '10s', '30s', '60s'])) {
+					return { ok: false, error: 'Invalid refresh interval' };
+				}
+				const ctx = cursor();
+				ctx.set('nlbwmon', '@nlbwmon[0]', 'refresh_interval', val);
+				ctx.commit('nlbwmon');
+				system('/etc/init.d/nlbwmon restart >/dev/null 2>&1');
+				return { ok: true, value: val, message: `Updated nlbwmon refresh interval to ${val}.` };
+			} else if (act == 'reset_nlbw') {
+				system('/etc/init.d/nlbwmon stop >/dev/null 2>&1; rm -f /var/lib/nlbwmon/*.db* /tmp/g2425g_usage_prev.json; /etc/init.d/nlbwmon start >/dev/null 2>&1');
+				return { ok: true, message: 'Reset nlbwmon history database and delta baseline.' };
+			} else if (act == 'rename_device') {
+				let sep = index(val, '|');
+				if (sep <= 0) return { ok: false, error: 'Invalid rename payload' };
+				let mac = lc(trim(substr(val, 0, sep)));
+				let name = trim(substr(val, sep + 1));
+				if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) {
+					return { ok: false, error: 'Invalid MAC address' };
+				}
+				if (length(name) > 48 || match(name, /[^A-Za-z0-9 _.-]/)) {
+					return { ok: false, error: 'Name may contain up to 48 letters, digits, spaces, _ . -' };
+				}
+				let cur = {};
+				let raw = readfile('/etc/g2425g_aliases.json');
+				if (raw) { try { cur = json(raw) || {}; } catch (e) {} }
+				if (name) cur[mac] = name;
+				else delete cur[mac];
+				writefile('/etc/g2425g_aliases.json', sprintf('%J\n', cur));
+				ensure_sysupgrade_protected();
+				return { ok: true, mac: uc(mac), name: name, message: name ? `Renamed ${uc(mac)} to "${name}".` : `Cleared custom alias for ${uc(mac)}.` };
+			} else if (act == 'delete_uplink') {
+				let all = load_uplink_profiles();
+				if (all[val]) {
+					delete all[val];
+					writefile('/etc/g2425g_uplinks.json', sprintf('%J\n', all));
+				}
+				return { ok: true, message: 'Removed saved Wi-Fi uplink profile.' };
+			} else if (act == 'repair_apk_feeds') {
+				let cmd = "ARCH=$(sed -n \"s/^DISTRIB_ARCH='\\([^']*\\)'/\\1/p\" /etc/openwrt_release 2>/dev/null); DIST=/etc/apk/repositories.d/distfeeds.list; if [ -f \"$DIST\" ] && [ -n \"$ARCH\" ] && (uclient-fetch -q -T 5 -O /dev/null \"https://downloads.openwrt.org/snapshots/packages/${ARCH}/base/packages.adb\" 2>/dev/null || wget -q --spider -T 5 \"https://downloads.openwrt.org/snapshots/packages/${ARCH}/base/packages.adb\" 2>/dev/null); then TMPD=/tmp/distfeeds.tmp; : > \"$TMPD\"; while IFS= read -r l; do case \"$l\" in http*) if uclient-fetch -q -T 5 -O /dev/null \"$l\" 2>/dev/null || wget -q --spider -T 5 \"$l\" 2>/dev/null; then grep -Fxq \"$l\" \"$TMPD\" || echo \"$l\" >> \"$TMPD\"; else echo \"# Disabled unreachable feed: $l\" >> \"$TMPD\"; fi ;; *) echo \"$l\" >> \"$TMPD\" ;; esac; done < \"$DIST\"; for fd in base luci packages routing telephony video; do u=\"https://downloads.openwrt.org/snapshots/packages/${ARCH}/${fd}/packages.adb\"; grep -Fq \"$u\" \"$TMPD\" || { (uclient-fetch -q -T 5 -O /dev/null \"$u\" 2>/dev/null || wget -q --spider -T 5 \"$u\" 2>/dev/null) && echo \"$u\" >> \"$TMPD\"; }; done; mv \"$TMPD\" \"$DIST\"; apk update >/dev/null 2>&1; echo OK; else echo OFFLINE; fi";
+				let res = trim(run_cmd(cmd));
+				if (res == 'OFFLINE') return { ok: false, error: 'Router is offline or cannot reach downloads.openwrt.org right now.' };
+				return { ok: true, message: 'Verified & updated apk package feeds cleanly.' };
+			} else if (act == 'reboot') {
+				system('(sleep 2; reboot) >/dev/null 2>&1 &');
+				return { ok: true, message: 'Rebooting router (~60s)...' };
+			}
+			return { ok: false, error: 'Unsupported action' };
+		}
+	},
+
+	controls_status: {
+		args: {},
+		call: function() {
+			let raw = readfile('/var/run/g2425g_controls_state.json');
+			let st = {};
+			if (raw) { try { st = json(raw) || {}; } catch (e) {} }
+			let store = load_device_controls();
+			return { ok: true, state: st, count: length(keys(store.devices || {})), global_www_block: get_global_www_view(store, read_ctrl_drop_map()), global_speed_limit: get_global_speed_view(store) };
+		}
+	},
+
+	set_global_www_block: {
+		args: {
+			enabled_state: '',
+			scope: '',
+			allow_cidrs: '',
+			update_cidrs: '',
+			exempt_mac: '',
+			exempt_state: '',
+			exempt_macs: '',
+			update_exempt: ''
+		},
+		call: function(req) {
+			let a = req.args || {};
+			let store = load_device_controls();
+			store.devices ??= {};
+			store.global_www_block ??= { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] };
+			let gwb = store.global_www_block;
+			if (a.enabled_state == '1') gwb.enabled = true;
+			else if (a.enabled_state == '0') gwb.enabled = false;
+			if (a.scope == 'lan_only' || a.scope == 'intranet') gwb.scope = a.scope;
+			if (a.update_cidrs == '1') gwb.allow_cidrs = sanitize_www_cidrs(a.allow_cidrs || '');
+			let ex_map = {};
+			for (let m in (type(gwb.exempt_macs) == 'array' ? gwb.exempt_macs : [])) {
+				let ml = lc(trim((m || '') + ''));
+				if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) ex_map[ml] = true;
+			}
+			if (a.update_exempt == '1') {
+				ex_map = {};
+				for (let tok in split(trim((a.exempt_macs || '') + ''), /[ \t\r\n,;]+/)) {
+					let ml = lc(trim(tok));
+					if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) ex_map[ml] = true;
+				}
+				// Single source of truth: sync store.devices[*].www_exempt strictly to ex_map
+				for (let dk in keys(store.devices)) {
+					let dl = lc(trim(dk));
+					if (ex_map[dl]) {
+						store.devices[dk].www_exempt = true;
+					} else if (store.devices[dk].www_exempt) {
+						delete store.devices[dk].www_exempt;
+						let cv = build_ctrl_view(store.devices[dk], get_now_epoch_parts());
+						if (!cv.has_any && !store.devices[dk].schedule?.enabled && int(store.devices[dk].quota_mb || 0) == 0 && !length(store.devices[dk].notes || '')) {
+							delete store.devices[dk];
+						}
+					}
+				}
+				for (let emk in keys(ex_map)) {
+					store.devices[emk] ??= {};
+					store.devices[emk].www_exempt = true;
+				}
+			}
+			let em = lc(trim((a.exempt_mac || '') + ''));
+			if (em && match(em, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) {
+				if (a.exempt_state == '1') {
+					ex_map[em] = true;
+					store.devices[em] ??= {};
+					store.devices[em].www_exempt = true;
+				} else if (a.exempt_state == '0') {
+					delete ex_map[em];
+					if (store.devices[em]) {
+						delete store.devices[em].www_exempt;
+						let cv = build_ctrl_view(store.devices[em], get_now_epoch_parts());
+						if (!cv.has_any && !store.devices[em].schedule?.enabled && int(store.devices[em].quota_mb || 0) == 0 && !length(store.devices[em].notes || '')) {
+							delete store.devices[em];
+						}
+					}
+				}
+			}
+			let ex_list = keys(ex_map);
+			sort(ex_list);
+			gwb.exempt_macs = ex_list;
+			store.global_www_block = gwb;
+			save_device_controls(store);
+			let res_txt = apply_controls_async();
+			let res_obj = {};
+			if (res_txt) { try { res_obj = json(res_txt) || {}; } catch (e) {} }
+			let view = get_global_www_view(store, read_ctrl_drop_map());
+			return {
+				ok: true,
+				global_www_block: view,
+				applied: res_obj,
+				message: view.enabled
+					? (`WWW blocked for ALL devices (${view.scope == 'lan_only' ? 'This Router LAN Only' : 'Intranet: Main + Sub-Routers Allowed'}). ${length(view.exempt_macs)} exempt.`)
+					: `Router-wide WWW block disabled (scope saved: ${view.scope}).`
+			};
+		}
+	},
+
+	set_global_speed_limit: {
+		args: {
+			enabled_state: '',
+			mode: '',
+			scope: '',
+			allow_cidrs: '',
+			update_cidrs: '',
+			down_kbps: -1,
+			up_kbps: -1,
+			exempt_mac: '',
+			exempt_state: '',
+			exempt_macs: '',
+			update_exempt: ''
+		},
+		call: function(req) {
+			let a = req.args || {};
+			let store = load_device_controls();
+			store.devices ??= {};
+			store.global_speed_limit ??= { enabled: false, mode: 'shared', scope: 'www_only', allow_cidrs: [], down_kbps: 0, up_kbps: 0, exempt_macs: [] };
+			let gsl = store.global_speed_limit;
+			if (a.mode == 'per_device' || a.mode == 'shared') gsl.mode = a.mode;
+			if (a.scope == 'all_traffic' || a.scope == 'www_only') gsl.scope = a.scope;
+			if (a.update_cidrs == '1') gsl.allow_cidrs = sanitize_www_cidrs(a.allow_cidrs || '');
+			if (a.down_kbps != null && int(a.down_kbps) >= 0) {
+				let dk = int(a.down_kbps);
+				gsl.down_kbps = (dk > 1000000) ? 1000000 : dk;
+			}
+			if (a.up_kbps != null && int(a.up_kbps) >= 0) {
+				let uk = int(a.up_kbps);
+				gsl.up_kbps = (uk > 1000000) ? 1000000 : uk;
+			}
+			if (a.enabled_state == '1') {
+				if (int(gsl.down_kbps || 0) == 0 && int(gsl.up_kbps || 0) == 0) {
+					return { ok: false, error: 'Set at least a Download or Upload speed limit before enabling.' };
+				}
+				gsl.enabled = true;
+			} else if (a.enabled_state == '0') {
+				gsl.enabled = false;
+			} else if (int(gsl.down_kbps || 0) == 0 && int(gsl.up_kbps || 0) == 0) {
+				gsl.enabled = false;
+			}
+			let ex_map = {};
+			for (let m in (type(gsl.exempt_macs) == 'array' ? gsl.exempt_macs : [])) {
+				let ml = lc(trim((m || '') + ''));
+				if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) ex_map[ml] = true;
+			}
+			if (a.update_exempt == '1') {
+				ex_map = {};
+				for (let tok in split(trim((a.exempt_macs || '') + ''), /[ \t\r\n,;]+/)) {
+					let ml = lc(trim(tok));
+					if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) ex_map[ml] = true;
+				}
+				// Single source of truth: sync store.devices[*].speed_exempt strictly to ex_map
+				for (let dk in keys(store.devices)) {
+					let dl = lc(trim(dk));
+					if (ex_map[dl]) {
+						store.devices[dk].speed_exempt = true;
+					} else if (store.devices[dk].speed_exempt) {
+						delete store.devices[dk].speed_exempt;
+						let cv = build_ctrl_view(store.devices[dk], get_now_epoch_parts());
+						if (!cv.has_any && !store.devices[dk].schedule?.enabled && int(store.devices[dk].quota_mb || 0) == 0 && !length(store.devices[dk].notes || '')) {
+							delete store.devices[dk];
+						}
+					}
+				}
+				for (let emk in keys(ex_map)) {
+					store.devices[emk] ??= {};
+					store.devices[emk].speed_exempt = true;
+				}
+			}
+			let em = lc(trim((a.exempt_mac || '') + ''));
+			if (em && match(em, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) {
+				if (a.exempt_state == '1') {
+					ex_map[em] = true;
+					store.devices[em] ??= {};
+					store.devices[em].speed_exempt = true;
+				} else if (a.exempt_state == '0') {
+					delete ex_map[em];
+					if (store.devices[em]) {
+						delete store.devices[em].speed_exempt;
+						let cv = build_ctrl_view(store.devices[em], get_now_epoch_parts());
+						if (!cv.has_any && !store.devices[em].schedule?.enabled && int(store.devices[em].quota_mb || 0) == 0 && !length(store.devices[em].notes || '')) {
+							delete store.devices[em];
+						}
+					}
+				}
+			}
+			let ex_list = keys(ex_map);
+			sort(ex_list);
+			gsl.exempt_macs = ex_list;
+			store.global_speed_limit = gsl;
+			save_device_controls(store);
+			let res_txt = apply_controls_async();
+			let res_obj = {};
+			if (res_txt) { try { res_obj = json(res_txt) || {}; } catch (e) {} }
+			let view = get_global_speed_view(store);
+			let fmt_r = function(k) { return (k <= 0) ? '∞' : (k >= 1000 && (k % 1000) == 0 ? `${k/1000}M` : `${k}K`); };
+			return {
+				ok: true,
+				global_speed_limit: view,
+				applied: res_obj,
+				message: view.enabled
+					? (`Global speed limit active: ${view.mode == 'per_device' ? 'Per-Device' : 'Shared Total'} (${view.scope == 'all_traffic' ? 'All Traffic' : 'WWW Only — Intranet Full Speed'}) ↓${fmt_r(view.down_kbps)} / ↑${fmt_r(view.up_kbps)}. ${length(view.exempt_macs)} exempt.`)
+					: `Global speed limit disabled (saved: ${view.mode == 'per_device' ? 'Per-Device' : 'Shared Total'}, ${view.scope == 'all_traffic' ? 'All Traffic' : 'WWW Only'}).`
+			};
+		}
+	},
+
+	set_device_control: {
+		args: {
+			mac: '',
+			blocked_state: '',
+			internet_state: '',
+			pause_minutes: -1,
+			pause_until: -1,
+			down_kbps: -1,
+			up_kbps: -1,
+			priority: '',
+			sched_state: '',
+			sched_start: '',
+			sched_end: '',
+			sched_days: '',
+			quota_mb: -1,
+			quota_period: '',
+			quota_action: '',
+			lan_isolated_state: '',
+			force_dns_state: '',
+			block_quic_state: '',
+			block_p2p_state: '',
+			web_only_state: '',
+			www_exempt_state: '',
+			speed_exempt_state: '',
+			blocked_ports: '',
+			update_ports: '',
+			notes: '',
+			update_notes: '',
+			client_ip: '',
+			confirm_self: ''
+		},
+		call: function(req) {
+			let a = req.args || {};
+			let mac = lc(trim((a.mac || '') + ''));
+			if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/))
+				return { ok: false, error: 'Invalid MAC address' };
+			let self_macs = discover_self_macs();
+			if (self_macs[mac])
+				return { ok: false, error: 'Cannot apply restrictions to the router itself' };
+			// E4: Admin-client self-lockout confirmation
+			if (a.confirm_self != '1' && (a.blocked_state == '1' || a.internet_state == '1')) {
+				let cip = trim('' + (a.client_ip || ''));
+				if (cip) {
+					let arp = readfile('/proc/net/arp') || '';
+					for (let ln in split(arp, '\n')) {
+						let am = match(ln, /^(\d+\.\d+\.\d+\.\d+)\s+\S+\s+\S+\s+([0-9a-fA-F:]{17})/);
+						if (am && am[1] == cip && lc(am[2]) == mac) {
+							return { ok: false, require_confirm: true, error: `Warning: ${mac} (${cip}) appears to be your current admin PC. Confirm to avoid locking yourself out.` };
+						}
+					}
+				}
+			}
+
+			let store = load_device_controls();
+			store.devices ??= {};
+			let cur = store.devices[mac] || {
+				blocked: false,
+				internet_disabled: false,
+				pause_until: 0,
+				down_kbps: 0,
+				up_kbps: 0,
+				priority: 'normal',
+				lan_isolated: false,
+				force_dns: false,
+				block_quic: false,
+				block_p2p: false,
+				web_only: false,
+				blocked_ports: '',
+				schedule: { enabled: false, days: [0,1,2,3,4,5,6], start: '22:00', end: '07:00' },
+				quota_mb: 0,
+				quota_period: 'daily',
+				quota_action: 'pause',
+				quota_exceeded: false,
+				notes: ''
+			};
+
+			let now_p = get_now_epoch_parts();
+			if (a.blocked_state == '1') cur.blocked = true;
+			else if (a.blocked_state == '0') cur.blocked = false;
+			if (a.internet_state == '1') cur.internet_disabled = true;
+			else if (a.internet_state == '0') cur.internet_disabled = false;
+			if (a.lan_isolated_state == '1') cur.lan_isolated = true;
+			else if (a.lan_isolated_state == '0') cur.lan_isolated = false;
+			if (a.force_dns_state == '1') cur.force_dns = true;
+			else if (a.force_dns_state == '0') cur.force_dns = false;
+			if (a.block_quic_state == '1') cur.block_quic = true;
+			else if (a.block_quic_state == '0') cur.block_quic = false;
+			if (a.block_p2p_state == '1') cur.block_p2p = true;
+			else if (a.block_p2p_state == '0') cur.block_p2p = false;
+			if (a.web_only_state == '1') cur.web_only = true;
+			else if (a.web_only_state == '0') cur.web_only = false;
+			if (a.www_exempt_state == '1' || a.www_exempt_state == '0') {
+				let want_ex = (a.www_exempt_state == '1');
+				if (want_ex) cur.www_exempt = true;
+				else delete cur.www_exempt;
+				store.global_www_block ??= { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] };
+				let ex_m = {};
+				for (let em in (type(store.global_www_block.exempt_macs) == 'array' ? store.global_www_block.exempt_macs : [])) {
+					let ml = lc(trim((em || '') + ''));
+					if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) ex_m[ml] = true;
+				}
+				if (want_ex) ex_m[mac] = true;
+				else delete ex_m[mac];
+				let ex_l = keys(ex_m);
+				sort(ex_l);
+				store.global_www_block.exempt_macs = ex_l;
+			}
+			if (a.speed_exempt_state == '1' || a.speed_exempt_state == '0') {
+				let want_sex = (a.speed_exempt_state == '1');
+				if (want_sex) cur.speed_exempt = true;
+				else delete cur.speed_exempt;
+				store.global_speed_limit ??= { enabled: false, mode: 'shared', down_kbps: 0, up_kbps: 0, exempt_macs: [] };
+				let sex_m = {};
+				for (let em in (type(store.global_speed_limit.exempt_macs) == 'array' ? store.global_speed_limit.exempt_macs : [])) {
+					let ml = lc(trim((em || '') + ''));
+					if (match(ml, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) sex_m[ml] = true;
+				}
+				if (want_sex) sex_m[mac] = true;
+				else delete sex_m[mac];
+				let sex_l = keys(sex_m);
+				sort(sex_l);
+				store.global_speed_limit.exempt_macs = sex_l;
+			}
+			if (a.update_ports == '1') {
+				let cleaned = [];
+				for (let tok in split(trim((a.blocked_ports || '') + ''), /[ \t,;]+/)) {
+					if (!tok) continue;
+					if (match(tok, /^\d{1,5}$/) || match(tok, /^\d{1,5}-\d{1,5}$/)) push(cleaned, tok);
+					if (length(cleaned) >= 16) break;
+				}
+				cur.blocked_ports = join(', ', cleaned);
+			}
+			if (int(a.pause_minutes) == 0) {
+				cur.pause_until = 0;
+			} else if (int(a.pause_minutes) > 0) {
+				let pm = int(a.pause_minutes);
+				if (pm > 10080) pm = 10080;
+				cur.pause_until = now_p.epoch + pm * 60;
+			} else if (int(a.pause_until) >= 0) {
+				cur.pause_until = int(a.pause_until);
+			}
+			if (int(a.down_kbps) >= 0) {
+				let dk = int(a.down_kbps);
+				cur.down_kbps = (dk > 1000000) ? 1000000 : dk;
+			}
+			if (int(a.up_kbps) >= 0) {
+				let uk = int(a.up_kbps);
+				cur.up_kbps = (uk > 1000000) ? 1000000 : uk;
+			}
+			if (a.priority in ['high', 'normal', 'low']) {
+				cur.priority = a.priority;
+			}
+			if (a.sched_state == '1' || a.sched_state == '0') {
+				let s_days = cur.schedule?.days || [0,1,2,3,4,5,6];
+				let raw_d = trim((a.sched_days || '') + '');
+				if (raw_d) {
+					let parsed = [];
+					for (let tok in split(raw_d, ',')) {
+						let n = int(trim(tok));
+						if (n >= 0 && n <= 6) push(parsed, n);
+					}
+					if (length(parsed) > 0) s_days = parsed;
+				}
+				cur.schedule = {
+					enabled: (a.sched_state == '1'),
+					days: s_days,
+					start: match(trim((a.sched_start || '') + ''), /^\d{1,2}:\d{2}$/) ? trim(a.sched_start) : (cur.schedule?.start || '22:00'),
+					end: match(trim((a.sched_end || '') + ''), /^\d{1,2}:\d{2}$/) ? trim(a.sched_end) : (cur.schedule?.end || '07:00')
+				};
+			}
+			if (int(a.quota_mb) >= 0) {
+				let qm = int(a.quota_mb);
+				cur.quota_mb = (qm > 1048576) ? 1048576 : qm;
+				if (qm == 0) cur.quota_exceeded = false;
+			}
+			if (a.quota_period in ['daily', 'total']) cur.quota_period = a.quota_period;
+			if (a.quota_action in ['pause', 'alert']) cur.quota_action = a.quota_action;
+			if (a.update_notes == '1') {
+				let nt = trim((a.notes || '') + '');
+				if (length(nt) > 120) nt = substr(nt, 0, 120);
+				cur.notes = nt;
+			}
+			cur.updated = now_p.epoch;
+
+			let cview = build_ctrl_view(cur, now_p);
+			if (!cview.has_any && !cur.schedule?.enabled && int(cur.quota_mb || 0) == 0 && !length(cur.notes || '')) {
+				delete store.devices[mac];
+			} else {
+				store.devices[mac] = cur;
+			}
+			save_device_controls(store);
+			let res_txt = apply_controls_async();
+			let res_obj = {};
+			if (res_txt) { try { res_obj = json(res_txt) || {}; } catch (e) {} }
+			return {
+				ok: true,
+				mac: uc(mac),
+				control: cview,
+				applied: res_obj,
+				message: `Updated controls for ${uc(mac)}.`
+			};
+		}
+	},
+
+	kick_device: {
+		args: { mac: '' },
+		call: function(req) {
+			let mac = lc(trim((req.args?.mac || '') + ''));
+			if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/))
+				return { ok: false, error: 'Invalid MAC address' };
+			if (!access('/usr/libexec/g2425g-controls'))
+				return { ok: false, error: 'g2425g-controls helper not installed' };
+			let out = trim(run_cmd(`/usr/libexec/g2425g-controls kick ${sh_quote(mac)} 2>/dev/null`));
+			try {
+				let j = json(out);
+				if (j && j.ok) {
+					j.message = `Disconnected ${uc(mac)} from Wi-Fi (${j.aps_notified || 0} AP radio(s) notified).`;
+					return j;
+				}
+				return j || { ok: false, error: 'Kick failed' };
+			} catch (e) {
+				return { ok: false, error: 'Kick command error' };
+			}
+		}
+	},
+
+	wol_device: {
+		args: { mac: '' },
+		call: function(req) {
+			let mac = lc(trim((req.args?.mac || '') + ''));
+			if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/))
+				return { ok: false, error: 'Invalid MAC address' };
+			if (!access('/usr/libexec/g2425g-controls'))
+				return { ok: false, error: 'g2425g-controls helper not installed' };
+			let out = trim(run_cmd(`/usr/libexec/g2425g-controls wol ${sh_quote(mac)} 2>/dev/null`));
+			try {
+				let j = json(out);
+				if (j && j.ok) {
+					j.message = `Sent Wake-on-LAN magic packet to ${uc(mac)} (${j.broadcast || 'broadcast'}).`;
+					return j;
+				}
+				return j || { ok: false, error: 'Wake-on-LAN failed' };
+			} catch (e) {
+				return { ok: false, error: 'WoL command error' };
+			}
+		}
+	},
+
+	set_dns_block: {
+		args: { categories: '', domains: '' },
+		call: function(req) {
+			let a = req.args || {};
+			let allowed_cats = { ads: true, adult: true, social: true, streaming: true, gaming: true };
+			let cats = [];
+			let seen_c = {};
+			for (let tok in split(trim((a.categories || '') + ''), /[ \t,]+/)) {
+				let c = lc(trim(tok));
+				if (allowed_cats[c] && !seen_c[c]) { seen_c[c] = true; push(cats, c); }
+			}
+			let doms = [];
+			let seen_d = {};
+			for (let tok in split(trim((a.domains || '') + ''), /[ \t\r\n,;]+/)) {
+				let d = lc(trim(tok));
+				d = replace(d, /^https?:\/\//, '');
+				d = replace(d, /\/.*$/, '');
+				d = replace(d, /^\*\./, '');
+				d = replace(d, /^www\./, '');
+				if (d && length(d) <= 128 && match(d, /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/) && !seen_d[d]) {
+					seen_d[d] = true;
+					push(doms, d);
+				}
+				if (length(doms) >= 120) break;
+			}
+			let store = load_device_controls();
+			store.dns_block = { categories: cats, domains: doms };
+			save_device_controls(store);
+			let res_txt = apply_controls_async();
+			let res_obj = {};
+			if (res_txt) { try { res_obj = json(res_txt) || {}; } catch (e) {} }
+			return {
+				ok: true,
+				dns_block: store.dns_block,
+				applied: res_obj,
+				message: `Updated router-wide DNS blocklist (${res_obj.dns_blocked_count || 0} domains active).`
+			};
+		}
+	},
+
+	set_static_lease: {
+		args: { mac: '', ip: '', name: '', remove: false },
+		call: function(req) {
+			let a = req.args || {};
+			let mac = lc(trim((a.mac || '') + ''));
+			if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/))
+				return { ok: false, error: 'Invalid MAC address' };
+			const ctx = cursor();
+			ctx.load('dhcp');
+			let existing = [];
+			ctx.foreach('dhcp', 'host', s => {
+				let ml = lc(first_str(s.mac));
+				if (index(ml, mac) >= 0) push(existing, s['.name']);
+			});
+			if (a.remove) {
+				for (let sid in existing) ctx.delete('dhcp', sid);
+				ctx.commit('dhcp');
+				system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true');
+				return { ok: true, mac: uc(mac), removed: true, message: `Removed static DHCP reservation for ${uc(mac)}.` };
+			}
+			let ip = strip_cidr(trim((a.ip || '') + ''));
+			if (!is_valid_ipv4(ip)) return { ok: false, error: 'Valid IPv4 address required' };
+			let name = trim((a.name || '') + '');
+			name = replace(name, /[^A-Za-z0-9_-]/g, '');
+			if (length(name) > 32) name = substr(name, 0, 32);
+			let sid = length(existing) > 0 ? existing[0] : ctx.add('dhcp', 'host');
+			ctx.set('dhcp', sid, 'mac', uc(mac));
+			ctx.set('dhcp', sid, 'ip', ip);
+			if (name) ctx.set('dhcp', sid, 'name', name);
+			else ctx.delete('dhcp', sid, 'name');
+			ctx.set('dhcp', sid, 'dns', '1');
+			ctx.commit('dhcp');
+			system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true');
+			return { ok: true, mac: uc(mac), ip: ip, name: name, message: `Reserved ${ip} for ${uc(mac)}.` };
+		}
+	},
+
+	bulk_control: {
+		args: { action: '', mac: '' },
+		call: function(req) {
+			let act = trim((req.args?.action || '') + '');
+			let mac = lc(trim((req.args?.mac || '') + ''));
+			let store = load_device_controls();
+			store.devices ??= {};
+			if (act == 'resume_all') {
+				for (let k in keys(store.devices)) {
+					store.devices[k].internet_disabled = false;
+					store.devices[k].pause_until = 0;
+					store.devices[k].quota_exceeded = false;
+				}
+				save_device_controls(store);
+				apply_controls_async();
+				return { ok: true, message: 'Resumed internet access for all paused devices.' };
+			} else if (act == 'unblock_all') {
+				for (let k in keys(store.devices)) {
+					store.devices[k].blocked = false;
+				}
+				save_device_controls(store);
+				apply_controls_async();
+				return { ok: true, message: 'Unblocked all blocked devices.' };
+			} else if (act == 'clear_limits') {
+				for (let k in keys(store.devices)) {
+					store.devices[k].down_kbps = 0;
+					store.devices[k].up_kbps = 0;
+					store.devices[k].priority = 'normal';
+				}
+				save_device_controls(store);
+				apply_controls_async();
+				return { ok: true, message: 'Cleared all speed limits & QoS priorities.' };
+			} else if (act == 'www_off_all') {
+				store.global_www_block ??= { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] };
+				store.global_www_block.enabled = true;
+				save_device_controls(store);
+				apply_controls_async();
+				return { ok: true, message: 'Blocked public WWW for ALL devices (local/intranet allowed).' };
+			} else if (act == 'www_on_all') {
+				store.global_www_block ??= { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] };
+				store.global_www_block.enabled = false;
+				save_device_controls(store);
+				apply_controls_async();
+				return { ok: true, message: 'Restored WWW access for all devices.' };
+			} else if (act == 'reset_device') {
+				if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/))
+					return { ok: false, error: 'Invalid MAC address' };
+				delete store.devices[mac];
+				if (store.global_www_block && type(store.global_www_block.exempt_macs) == 'array') {
+					store.global_www_block.exempt_macs = filter(store.global_www_block.exempt_macs, x => lc(trim(x)) != mac);
+				}
+				if (store.global_speed_limit && type(store.global_speed_limit.exempt_macs) == 'array') {
+					store.global_speed_limit.exempt_macs = filter(store.global_speed_limit.exempt_macs, x => lc(trim(x)) != mac);
+				}
+				save_device_controls(store);
+				apply_controls_async();
+				return { ok: true, message: `Reset all restrictions for ${uc(mac)}.` };
+			}
+			return { ok: false, error: 'Unsupported bulk action' };
+		}
+	},
+
+	scan: {
+		args: { band: 'all' },
+		call: function(req) {
+			let band = req.args?.band || 'all';
+			return { results: scan_band(band) };
+		}
+	},
+
+	apply: {
+		args: {
+			mode: 'gpon',
+			gpon_preset: 'jio',
+			gpon_vlan: '',
+			gpon_id_mode: 'native',
+			gpon_sn: '',
+			gpon_mac: '',
+			gpon_ploam: '',
+			gpon_hw_version: '',
+			gpon_loid: '',
+			gpon_loid_pass: '',
+			gpon_oui: '',
+			wan_mtu: '',
+			wan_port: '',
+			wan_proto: 'dhcp',
+			wan_ip: '',
+			wan_gw: '',
+			wan_dns: '',
+			pppoe_user: '',
+			pppoe_pass: '',
+			bridge_ip_mode: 'static',
+			lan_ip: '192.168.1.1/24',
+			lan_gw: '',
+			lan_dns: '',
+			rescue_ip: '192.168.29.254/24',
+			rep_band: '5g',
+			rep_ssid: '',
+			rep_bssid: '',
+			rep_enc: 'psk2',
+			rep_key: '',
+			rep_channel: 'auto',
+			ap2_enabled: true,
+			ap2_ssid: '',
+			ap2_key: '',
+			ap2_chan: '',
+			ap2_htmode: '',
+			ap5_enabled: true,
+			ap5_ssid: '',
+			ap5_key: '',
+			ap5_chan: '',
+			ap5_htmode: '',
+			hostname: ''
+		},
+		call: function(req) {
+			const a = req.args || {};
+			const mode = a.mode || 'gpon';
+			if (!(mode in ['gpon', 'router', 'ap_bridge', 'repeater_relayd', 'repeater_wwan']))
+				return { ok: false, error: 'Invalid mode' };
+
+			const ctx = cursor();
+			const ubus = connect();
+			let wstat = ubus.call('network.wireless', 'status') || {};
+			ubus.disconnect();
+
+			let valid_ports = discover_lan_ports(ctx);
+			let br_sec = find_bridge_device_sec(ctx, 'br-lan');
+			let z_lan = find_fw_zone_sec(ctx, 'lan', 0);
+			let z_wan = find_fw_zone_sec(ctx, 'wan', 1);
+			let fw_def = find_fw_defaults_sec(ctx);
+			let radios = discover_radios(ctx);
+			let r2 = radios['2g']?.name;
+			let r5 = radios['5g']?.name;
+			let ap2_sec = radios['2g']?.ap_iface;
+			let ap5_sec = radios['5g']?.ap_iface;
+
+			let existing_sta = find_sta_sec(ctx);
+			let sta_name = 'repeater_sta';
+			let prev_wwan_ssid = existing_sta ? first_str(ctx.get('wireless', existing_sta, 'ssid')) : '';
+			let prev_wwan_key = existing_sta ? first_str(ctx.get('wireless', existing_sta, 'key')) : '';
+			let prev_ap2_enc = ap2_sec ? first_str(ctx.get('wireless', ap2_sec, 'encryption')) : 'psk2';
+			let prev_ap5_enc = ap5_sec ? first_str(ctx.get('wireless', ap5_sec, 'encryption')) : 'psk2';
+
+			let req_hn = trim((a.hostname || '') + '');
+			if (req_hn && match(req_hn, /^[A-Za-z0-9-]{1,32}$/)) {
+				ctx.set('system', '@system[0]', 'hostname', req_hn);
+			}
+
+			ctx.delete('network', 'wan');
+			ctx.delete('network', 'wan6');
+			ctx.delete('network', 'wwan');
+			ctx.delete('network', 'stabridge');
+			ctx.delete('network', 'relay_bridge');
+			ctx.delete('network', 'lan_rescue');
+			ctx.delete('wireless', 'wwan');
+			ctx.delete('wireless', 'repeater_sta');
+			if (existing_sta && existing_sta != 'wwan' && existing_sta != 'repeater_sta')
+				ctx.delete('wireless', existing_sta);
+
+			let lan_ports = valid_ports;
+			let redirect_ip = strip_cidr(first_str(ctx.get('network', 'lan', 'ipaddr')) || '192.168.1.1');
+			let use_relayd = false;
+			let touch_xpon = false;
+
+			if (mode == 'gpon') {
+				let pon_netdev = get_gpon_netdev();
+				let has_gpon_stack = !!(access(`/sys/class/net/${pon_netdev}`) || access('/etc/init.d/g2425g-fibre') || access('/etc/init.d/g2425g-omci') || access('/etc/config/g2425g-gpon'));
+				if (!has_gpon_stack)
+					return { ok: false, error: 'GPON driver/stack is not present on this image' };
+				touch_xpon = true;
+				let prev_pppoe_pass = first_str(ctx.get('network', 'wan', 'password'));
+				let preset = a.gpon_preset || 'custom';
+				let raw_vlan = trim((a.gpon_vlan ?? '') + '');
+				let wproto = (a.wan_proto in ['dhcp', 'pppoe', 'static']) ? a.wan_proto : 'dhcp';
+				let vlan = raw_vlan;
+				if (preset == 'jio') { vlan = raw_vlan || '1015'; wproto = 'dhcp'; }
+				else if (preset == 'airtel') { vlan = raw_vlan || '100'; wproto = 'pppoe'; }
+				else if (preset == 'bsnl') { vlan = raw_vlan || '128'; wproto = 'pppoe'; }
+				// Untag support: blank or '0' attaches directly to GPON_NETDEV (no .0 VLAN tag)
+				let pon_dev = pon_netdev;
+				if (vlan != '' && vlan != '0') {
+					let vn = int(vlan);
+					if (vn < 1 || vn > 4094) return { ok: false, error: 'GPON VLAN ID must be 0 (untagged) or 1–4094' };
+					pon_dev = `${pon_netdev}.${vn}`;
+				}
+				let req_mtu = int(trim((a.wan_mtu ?? '') + '') || '0');
+				let lip = is_valid_ipv4(a.lan_ip) ? ensure_cidr(a.lan_ip, '24') : '192.168.1.1/24';
+				redirect_ip = strip_cidr(lip);
+
+				ctx.set('network', br_sec, 'ports', valid_ports);
+				ctx.set('network', 'lan', 'proto', 'static');
+				ctx.set('network', 'lan', 'ipaddr', lip);
+				ctx.delete('network', 'lan', 'gateway');
+				ctx.delete('network', 'lan', 'dns');
+
+				ctx.set('network', 'wan', 'interface');
+				ctx.set('network', 'wan', 'device', pon_dev);
+				ctx.set('network', 'wan', 'proto', wproto);
+				ctx.set('network', 'wan', 'metric', '10');
+				if (wproto == 'dhcp') {
+					ctx.set('network', 'wan', 'hostname', '*');
+					if (req_mtu >= 576 && req_mtu <= 1500) ctx.set('network', 'wan', 'mtu', '' + req_mtu);
+				} else if (wproto == 'pppoe') {
+					if (!trim((a.pppoe_user || '') + '')) return { ok: false, error: 'PPPoE Username is required for PPPoE Fiber WAN' };
+					ctx.set('network', 'wan', 'username', trim((a.pppoe_user || '') + ''));
+					let ppass = (length((a.pppoe_pass || '') + '') > 0) ? (a.pppoe_pass + '') : prev_pppoe_pass;
+					ctx.set('network', 'wan', 'password', ppass);
+					ctx.set('network', 'wan', 'ipv6', '1');
+					ctx.set('network', 'wan', 'mtu', '' + ((req_mtu >= 576 && req_mtu <= 1492) ? req_mtu : 1480));
+				} else if (wproto == 'static') {
+					if (!is_valid_ipv4(a.wan_ip)) return { ok: false, error: 'Invalid Static WAN IP' };
+					ctx.set('network', 'wan', 'ipaddr', ensure_cidr(a.wan_ip, '24'));
+					if (is_valid_ipv4(a.wan_gw)) ctx.set('network', 'wan', 'gateway', strip_cidr(a.wan_gw));
+					if (trim(a.wan_dns || '')) ctx.set('network', 'wan', 'dns', split(trim(a.wan_dns), /\s+/));
+					if (req_mtu >= 576 && req_mtu <= 1500) ctx.set('network', 'wan', 'mtu', '' + req_mtu);
+				}
+
+				if ((a.gpon_id_mode || 'native') == 'clone') {
+					let sn = trim((a.gpon_sn || '') + '');
+					let mac = normalize_mac((a.gpon_mac || '') + '');
+					let ploam = trim((a.gpon_ploam || '') + '');
+					let hwv = trim((a.gpon_hw_version || '') + '');
+					let loid = trim((a.gpon_loid || '') + '');
+					let loid_p = trim((a.gpon_loid_pass || '') + '');
+					let oui = uc(replace(trim((a.gpon_oui || '') + ''), /[^0-9A-Fa-f]/g, ''));
+					if (!sn && !mac && !ploam && !hwv && !loid && !oui)
+						return { ok: false, error: 'Enter at least one identity override (GPON SN, WAN MAC, PLOAM, HW Version, LOID, or OUI)' };
+					if (trim((a.gpon_mac || '') + '') && !mac)
+						return { ok: false, error: 'Invalid WAN MAC format (expected AA:BB:CC:DD:EE:FF)' };
+					if (oui && length(oui) != 6)
+						return { ok: false, error: 'OUI must be exactly 6 hex digits (first 3 bytes of base MAC)' };
+					if (access('/etc/config/g2425g-gpon')) {
+						ctx.set('g2425g-gpon', 'identity', 'identity');
+						if (sn) ctx.set('g2425g-gpon', 'identity', 'serial', sn);
+						else ctx.delete('g2425g-gpon', 'identity', 'serial');
+						// Real Nokia driver (g2425g-fibre / id_sum) reads 'ploam_password', NOT 'password'!
+						if (ploam) ctx.set('g2425g-gpon', 'identity', 'ploam_password', ploam);
+						else ctx.delete('g2425g-gpon', 'identity', 'ploam_password');
+						ctx.delete('g2425g-gpon', 'identity', 'password');
+						if (hwv) ctx.set('g2425g-gpon', 'identity', 'hw_version', hwv);
+						else ctx.delete('g2425g-gpon', 'identity', 'hw_version');
+						if (loid) ctx.set('g2425g-gpon', 'identity', 'loid', loid);
+						else ctx.delete('g2425g-gpon', 'identity', 'loid');
+						if (loid_p) ctx.set('g2425g-gpon', 'identity', 'loid_password', loid_p);
+						else ctx.delete('g2425g-gpon', 'identity', 'loid_password');
+						if (oui) ctx.set('g2425g-gpon', 'identity', 'oui', oui);
+						else ctx.delete('g2425g-gpon', 'identity', 'oui');
+						ctx.commit('g2425g-gpon');
+						system('chmod 600 /etc/config/g2425g-gpon >/dev/null 2>&1 || true');
+					}
+					if (mac) {
+						ctx.set('network', 'wan', 'macaddr', mac);
+						// Only inject DHCP Option 60/61 for DHCP IPoE ISP auth (e.g. JioFiber)
+						if (wproto == 'dhcp' && preset == 'jio') {
+							let cid = '01' + lc(replace(mac, /:/g, ''));
+							ctx.set('network', 'wan', 'vendorid', mac);
+							ctx.set('network', 'wan', 'clientid', cid);
+						}
+					}
+				} else if (access('/etc/config/g2425g-gpon')) {
+					for (let opt in ['serial', 'ploam_password', 'password', 'hw_version', 'loid', 'loid_password', 'oui'])
+						ctx.delete('g2425g-gpon', 'identity', opt);
+					ctx.commit('g2425g-gpon');
+					system('chmod 600 /etc/config/g2425g-gpon >/dev/null 2>&1 || true');
+				}
+
+				ctx.set('network', 'wan6', 'interface');
+				ctx.set('network', 'wan6', 'device', pon_dev);
+				ctx.set('network', 'wan6', 'proto', 'dhcpv6');
+				ctx.set('network', 'wan6', 'reqaddress', 'try');
+				ctx.set('network', 'wan6', 'reqprefix', 'auto');
+
+				ctx.set('dhcp', 'lan', 'ignore', '0');
+				ctx.set('dhcp', 'lan', 'ra', 'server');
+				ctx.set('dhcp', 'lan', 'dhcpv6', 'server');
+
+				ctx.set('firewall', z_lan, 'network', ['lan']);
+				ctx.set('firewall', z_wan, 'network', ['wan', 'wan6']);
+			}
+			else if (mode == 'router') {
+				let def_wp = length(valid_ports) > 0 ? valid_ports[length(valid_ports) - 1] : '';
+				let wp = (a.wan_port && a.wan_port in valid_ports) ? a.wan_port : def_wp;
+				if (!wp) return { ok: false, error: 'No LAN ports discovered for WAN' };
+				lan_ports = filter(valid_ports, p => p != wp);
+				let wproto = (a.wan_proto in ['dhcp', 'static', 'pppoe']) ? a.wan_proto : 'dhcp';
+				let lip = is_valid_ipv4(a.lan_ip) ? ensure_cidr(a.lan_ip, '24') : '192.168.1.1/24';
+				redirect_ip = strip_cidr(lip);
+
+				ctx.set('network', br_sec, 'ports', lan_ports);
+				ctx.set('network', 'lan', 'proto', 'static');
+				ctx.set('network', 'lan', 'ipaddr', lip);
+				ctx.delete('network', 'lan', 'gateway');
+				ctx.delete('network', 'lan', 'dns');
+
+				ctx.set('network', 'wan', 'interface');
+				ctx.set('network', 'wan', 'device', wp);
+				ctx.set('network', 'wan', 'proto', wproto);
+				if (wproto == 'static') {
+					if (!is_valid_ipv4(a.wan_ip)) return { ok: false, error: 'Invalid Static WAN IP' };
+					ctx.set('network', 'wan', 'ipaddr', ensure_cidr(a.wan_ip, '24'));
+					if (is_valid_ipv4(a.wan_gw)) ctx.set('network', 'wan', 'gateway', strip_cidr(a.wan_gw));
+					if (trim(a.wan_dns || '')) ctx.set('network', 'wan', 'dns', split(trim(a.wan_dns), /\s+/));
+				} else if (wproto == 'pppoe') {
+					ctx.set('network', 'wan', 'username', a.pppoe_user || '');
+					ctx.set('network', 'wan', 'password', a.pppoe_pass || '');
+					ctx.set('network', 'wan', 'ipv6', 'auto');
+				}
+				ctx.set('network', 'wan6', 'interface');
+				ctx.set('network', 'wan6', 'device', wp);
+				ctx.set('network', 'wan6', 'proto', 'dhcpv6');
+
+				ctx.set('dhcp', 'lan', 'ignore', '0');
+				ctx.set('dhcp', 'lan', 'ra', 'server');
+				ctx.set('dhcp', 'lan', 'dhcpv6', 'server');
+
+				ctx.set('firewall', z_lan, 'network', ['lan']);
+				ctx.set('firewall', z_wan, 'network', ['wan', 'wan6']);
+			}
+			else if (mode == 'ap_bridge') {
+				ctx.set('network', br_sec, 'ports', valid_ports);
+				let bip_mode = (a.bridge_ip_mode == 'dhcp') ? 'dhcp' : 'static';
+				let rip = is_valid_ipv4(a.rescue_ip) ? ensure_cidr(a.rescue_ip, '24') : '192.168.29.254/24';
+
+				if (bip_mode == 'dhcp') {
+					ctx.set('network', 'lan', 'proto', 'dhcp');
+					ctx.delete('network', 'lan', 'ipaddr');
+					ctx.delete('network', 'lan', 'gateway');
+					ctx.delete('network', 'lan', 'dns');
+					ctx.set('network', 'lan_rescue', 'interface');
+					ctx.set('network', 'lan_rescue', 'device', 'br-lan');
+					ctx.set('network', 'lan_rescue', 'proto', 'static');
+					ctx.set('network', 'lan_rescue', 'ipaddr', rip);
+					redirect_ip = strip_cidr(rip);
+				} else {
+					let lip = is_valid_ipv4(a.lan_ip) ? ensure_cidr(a.lan_ip, '24') : '192.168.1.250/24';
+					ctx.set('network', 'lan', 'proto', 'static');
+					ctx.set('network', 'lan', 'ipaddr', lip);
+					if (is_valid_ipv4(a.lan_gw)) ctx.set('network', 'lan', 'gateway', strip_cidr(a.lan_gw));
+					else ctx.delete('network', 'lan', 'gateway');
+					if (trim(a.lan_dns || '')) ctx.set('network', 'lan', 'dns', split(trim(a.lan_dns), /\s+/));
+					else ctx.delete('network', 'lan', 'dns');
+					redirect_ip = strip_cidr(lip);
+					if (strip_cidr(rip) != redirect_ip) {
+						ctx.set('network', 'lan_rescue', 'interface');
+						ctx.set('network', 'lan_rescue', 'device', 'br-lan');
+						ctx.set('network', 'lan_rescue', 'proto', 'static');
+						ctx.set('network', 'lan_rescue', 'ipaddr', rip);
+					}
+				}
+
+				ctx.set('dhcp', 'lan', 'ignore', '1');
+				ctx.set('dhcp', 'lan', 'ra', 'disabled');
+				ctx.set('dhcp', 'lan', 'dhcpv6', 'disabled');
+
+				ctx.set('firewall', z_lan, 'network', ['lan', 'lan_rescue']);
+				ctx.set('firewall', z_wan, 'network', ['wan', 'wan6']);
+			}
+			else {
+				let ssid = trim(a.rep_ssid || '');
+				if (!ssid) return { ok: false, error: 'Upstream Wi-Fi SSID is required' };
+				let band = (a.rep_band == '2g' && r2) ? '2g' : (r5 ? '5g' : '2g');
+				let radio = (band == '2g') ? r2 : r5;
+				if (!radio) return { ok: false, error: 'Target radio not found' };
+				let phy = find_phy_for_radio(radio, wstat);
+				let enc = (a.rep_enc in ['none', 'psk', 'psk2', 'sae', 'sae-mixed']) ? a.rep_enc : 'psk2';
+				let raw_key = (a.rep_key != null) ? (a.rep_key + '') : '';
+				let rep_key = '';
+				if (raw_key == '__USE_SAVED__') {
+					let profs = load_uplink_profiles();
+					let pk = profs[`${band}|${ssid}`];
+					rep_key = pk ? (pk.key || '') : ((prev_wwan_ssid == ssid) ? prev_wwan_key : '');
+				} else if (length(raw_key) > 0) {
+					rep_key = raw_key;
+				} else if (prev_wwan_ssid == ssid) {
+					rep_key = prev_wwan_key;
+				}
+				if (enc != 'none' && !rep_key)
+					return { ok: false, error: 'Upstream Wi-Fi password is required for secured network' };
+				save_uplink_profile(band, ssid, enc, (enc == 'none') ? '' : rep_key, trim((a.rep_channel ?? 'auto') + ''), trim(a.rep_bssid || ''));
+				ensure_sysupgrade_protected();
+
+				ctx.set('network', br_sec, 'ports', valid_ports);
+				ctx.set('network', br_sec, 'stp', '0');
+				ctx.set('wireless', radio, 'disabled', '0');
+				let ch = trim((a.rep_channel ?? 'auto') + '');
+				if (ch && ch != 'auto' && int(ch) > 0) {
+					ctx.set('wireless', radio, 'channel', ch);
+					if (band == '5g') {
+						ctx.set('wireless', radio, 'htmode', (int(ch) == 165) ? 'VHT20' : 'VHT80');
+					}
+				} else {
+					ctx.set('wireless', radio, 'channel', 'auto');
+					if (band == '5g') {
+						ctx.set('wireless', radio, 'htmode', 'VHT80');
+					}
+				}
+
+				ctx.set('network', 'wwan', 'interface');
+				ctx.set('network', 'wwan', 'proto', 'dhcp');
+
+				ctx.set('wireless', sta_name, 'wifi-iface');
+				ctx.set('wireless', sta_name, 'device', radio);
+				ctx.set('wireless', sta_name, 'mode', 'sta');
+				ctx.set('wireless', sta_name, 'network', 'wwan');
+				ctx.set('wireless', sta_name, 'ssid', ssid);
+				ctx.set('wireless', sta_name, 'encryption', enc);
+				ctx.set('wireless', sta_name, 'beacon_prot', '0');
+				ctx.set('wireless', sta_name, 'disabled', '0');
+				ctx.set('wireless', sta_name, 'macaddr', laa_mac_for_phy(phy));
+				if (enc != 'none') ctx.set('wireless', sta_name, 'key', rep_key);
+				if (trim(a.rep_bssid || '')) ctx.set('wireless', sta_name, 'bssid', trim(a.rep_bssid));
+				else ctx.delete('wireless', sta_name, 'bssid');
+
+				if (mode == 'repeater_relayd') {
+					use_relayd = true;
+					let lip = is_valid_ipv4(a.lan_ip) ? ensure_cidr(a.lan_ip, '24') : '192.168.1.250/24';
+					let rip = is_valid_ipv4(a.rescue_ip) ? ensure_cidr(a.rescue_ip, '24') : '192.168.29.254/24';
+					redirect_ip = strip_cidr(lip);
+
+					ctx.set('network', 'lan', 'proto', 'static');
+					ctx.set('network', 'lan', 'ipaddr', lip);
+					ctx.delete('network', 'lan', 'gateway');
+					ctx.delete('network', 'lan', 'dns');
+
+					if (strip_cidr(rip) != redirect_ip) {
+						ctx.set('network', 'lan_rescue', 'interface');
+						ctx.set('network', 'lan_rescue', 'device', 'br-lan');
+						ctx.set('network', 'lan_rescue', 'proto', 'static');
+						ctx.set('network', 'lan_rescue', 'ipaddr', rip);
+					}
+
+					ctx.set('network', 'stabridge', 'interface');
+					ctx.set('network', 'stabridge', 'proto', 'relay');
+					ctx.set('network', 'stabridge', 'network', ['lan', 'wwan']);
+					ctx.set('network', 'stabridge', 'ipaddr', redirect_ip);
+					ctx.set('network', 'stabridge', 'forward_bcast', '1');
+					ctx.set('network', 'stabridge', 'forward_dhcp', '1');
+					ctx.set('network', 'stabridge', 'expiry', '300');
+
+					ctx.set('dhcp', 'lan', 'ignore', '1');
+					ctx.set('dhcp', 'lan', 'ra', 'disabled');
+					ctx.set('dhcp', 'lan', 'dhcpv6', 'disabled');
+
+					ctx.set('firewall', z_lan, 'network', ['lan', 'lan_rescue', 'wwan']);
+					ctx.set('firewall', z_wan, 'network', ['wan', 'wan6']);
+					ctx.set('firewall', fw_def, 'flow_offloading', '0');
+					ctx.set('firewall', fw_def, 'flow_offloading_hw', '0');
+				} else {
+					let lip = is_valid_ipv4(a.lan_ip) ? ensure_cidr(a.lan_ip, '24') : '192.168.1.1/24';
+					redirect_ip = strip_cidr(lip);
+					ctx.set('network', 'lan', 'proto', 'static');
+					ctx.set('network', 'lan', 'ipaddr', lip);
+					ctx.delete('network', 'lan', 'gateway');
+					ctx.delete('network', 'lan', 'dns');
+
+					ctx.set('dhcp', 'lan', 'ignore', '0');
+					ctx.set('dhcp', 'lan', 'ra', 'server');
+					ctx.set('dhcp', 'lan', 'dhcpv6', 'server');
+
+					ctx.set('firewall', z_lan, 'network', ['lan']);
+					ctx.set('firewall', z_wan, 'network', ['wan', 'wan6', 'wwan']);
+					ctx.set('firewall', fw_def, 'flow_offloading', '1');
+				}
+			}
+
+			if (mode != 'repeater_relayd') {
+				ctx.set('network', br_sec, 'stp', '0');
+				ctx.set('firewall', fw_def, 'flow_offloading', '1');
+				if (first_str(ctx.get('system', '@system[0]', 'g2425g_ppe_default')) == '1') {
+					ctx.set('firewall', fw_def, 'flow_offloading_hw', '1');
+				}
+			}
+
+			if (r2 && ap2_sec) {
+				ctx.set('wireless', r2, 'disabled', '0');
+				if (!first_str(ctx.get('wireless', r2, 'country'))) ctx.set('wireless', r2, 'country', 'IN');
+				if ((mode != 'repeater_relayd' && mode != 'repeater_wwan') || a.rep_band != '2g') {
+					let req_ch2 = trim((a.ap2_chan || '') + '');
+					if (req_ch2 == 'auto' || (int(req_ch2) >= 1 && int(req_ch2) <= 13)) {
+						ctx.set('wireless', r2, 'channel', req_ch2);
+					} else {
+						let ch2 = first_str(ctx.get('wireless', r2, 'channel'));
+						if (!ch2 || ch2 == '1') ctx.set('wireless', r2, 'channel', 'auto');
+					}
+					if (a.ap2_htmode in ['HT20', 'HT40']) {
+						ctx.set('wireless', r2, 'htmode', a.ap2_htmode);
+					}
+				}
+				ctx.set('wireless', ap2_sec, 'disabled', (a.ap2_enabled == false) ? '1' : '0');
+				ctx.set('wireless', ap2_sec, 'uapsd', '0');
+				ctx.set('wireless', ap2_sec, 'wpa_group_rekey', '86400');
+				ctx.set('wireless', ap2_sec, 'disassoc_low_ack', '0');
+				ctx.set('wireless', ap2_sec, 'beacon_prot', '0');
+				ctx.set('wireless', ap2_sec, 'max_inactivity', '300');
+				ctx.delete('wireless', ap2_sec, 'ap_max_inactivity');
+				if (trim(a.ap2_ssid || '')) ctx.set('wireless', ap2_sec, 'ssid', trim(a.ap2_ssid));
+				if (length(a.ap2_key || '') > 0 && (length(a.ap2_key || '') < 8 || length(a.ap2_key || '') > 63) && a.ap2_key !== 'NONE') {
+					return { ok: false, error: '2.4 GHz Wi-Fi password must be 8-63 characters' };
+				}
+				if (length(a.ap2_key || '') >= 8) {
+					ctx.set('wireless', ap2_sec, 'encryption', (prev_ap2_enc in ['psk', 'psk2', 'sae', 'sae-mixed']) ? prev_ap2_enc : 'psk2');
+					ctx.set('wireless', ap2_sec, 'key', a.ap2_key);
+				} else if ((a.ap2_key || '') === 'NONE') {
+					ctx.set('wireless', ap2_sec, 'encryption', 'none');
+					ctx.delete('wireless', ap2_sec, 'key');
+				}
+			}
+
+			if (r5 && ap5_sec) {
+				ctx.set('wireless', r5, 'disabled', '0');
+				if (!first_str(ctx.get('wireless', r5, 'country'))) ctx.set('wireless', r5, 'country', 'IN');
+				ctx.set('wireless', r5, 'acs_exclude_dfs', '1');
+				let phy5 = find_phy_for_radio(r5, wstat);
+				let ndfs5 = discover_non_dfs_5g_chans(phy5);
+				let is_sta_5g = ((mode == 'repeater_relayd' || mode == 'repeater_wwan') && a.rep_band != '2g');
+				if (length(ndfs5) > 0 && !is_sta_5g) {
+					ctx.set('wireless', r5, 'chanlist', join(' ', ndfs5));
+				} else if (is_sta_5g) {
+					ctx.delete('wireless', r5, 'chanlist');
+				}
+				if (mode == 'gpon' || mode == 'router' || mode == 'ap_bridge' || ((mode == 'repeater_relayd' || mode == 'repeater_wwan') && a.rep_band == '2g')) {
+					let req_ch5 = trim((a.ap5_chan || '') + '');
+					let req_ht5 = trim((a.ap5_htmode || '') + '');
+					let fb_ch5 = (length(ndfs5) > 0) ? ndfs5[0] : '44';
+					ctx.set('wireless', r5, 'channel', (req_ch5 == 'auto' || int(req_ch5) >= 36) ? req_ch5 : fb_ch5);
+					ctx.set('wireless', r5, 'htmode', (req_ht5 in ['VHT20', 'VHT40', 'VHT80']) ? req_ht5 : 'VHT80');
+				}
+				ctx.set('wireless', ap5_sec, 'disabled', (a.ap5_enabled == false) ? '1' : '0');
+				ctx.set('wireless', ap5_sec, 'uapsd', '0');
+				ctx.set('wireless', ap5_sec, 'wpa_group_rekey', '86400');
+				ctx.set('wireless', ap5_sec, 'disassoc_low_ack', '0');
+				ctx.set('wireless', ap5_sec, 'beacon_prot', '0');
+				ctx.set('wireless', ap5_sec, 'max_inactivity', '300');
+				ctx.delete('wireless', ap5_sec, 'ap_max_inactivity');
+				if (trim(a.ap5_ssid || '')) ctx.set('wireless', ap5_sec, 'ssid', trim(a.ap5_ssid));
+				if (length(a.ap5_key || '') > 0 && (length(a.ap5_key || '') < 8 || length(a.ap5_key || '') > 63) && a.ap5_key !== 'NONE') {
+					return { ok: false, error: '5 GHz Wi-Fi password must be 8-63 characters' };
+				}
+				if (length(a.ap5_key || '') >= 8) {
+					ctx.set('wireless', ap5_sec, 'encryption', (prev_ap5_enc in ['psk', 'psk2', 'sae', 'sae-mixed']) ? prev_ap5_enc : 'psk2');
+					ctx.set('wireless', ap5_sec, 'key', a.ap5_key);
+				} else if ((a.ap5_key || '') === 'NONE') {
+					ctx.set('wireless', ap5_sec, 'encryption', 'none');
+					ctx.delete('wireless', ap5_sec, 'key');
+				}
+			}
+
+			// Nokia G-2425G-A LEDs are managed by /etc/init.d/led and /etc/init.d/g2425g-leds.
+			ctx.commit('system');
+			ctx.commit('network');
+			ctx.commit('wireless');
+			ctx.commit('dhcp');
+			ctx.commit('firewall');
+
+			let xpon_cmd = touch_xpon
+				? ((access('/etc/init.d/g2425g-fibre') ? '/etc/init.d/g2425g-fibre start >/dev/null 2>&1 || /etc/init.d/g2425g-fibre reload >/dev/null 2>&1; ' : '')
+				 + (access('/etc/init.d/g2425g-omci') ? '/etc/init.d/g2425g-omci start >/dev/null 2>&1 || /etc/init.d/g2425g-omci reload >/dev/null 2>&1; ' : ''))
+				: '';
+			let led_cmd = '/etc/init.d/led restart >/dev/null 2>&1; PID=$(cat /var/run/g2425g-leds.pid 2>/dev/null); if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then kill -USR1 "$PID" 2>/dev/null; elif [ -x /etc/init.d/g2425g-leds ]; then /etc/init.d/g2425g-leds restart >/dev/null 2>&1; fi';
+			let relay_cmd = use_relayd
+				? '/etc/init.d/relayd enable 2>/dev/null; i=0; while [ $i -lt 20 ]; do ifstatus wwan 2>/dev/null | grep -q \'"up": true\' && break; sleep 1; i=$((i+1)); done; /etc/init.d/relayd restart 2>/dev/null'
+				: '/etc/init.d/relayd stop 2>/dev/null; /etc/init.d/relayd disable 2>/dev/null';
+
+			let bg = `(sleep 1; ${xpon_cmd}/etc/init.d/firewall reload; /etc/init.d/dnsmasq restart; /etc/init.d/network reload; wifi reload; ${relay_cmd}; ${led_cmd}) >/tmp/g2425g_apply.log 2>&1 &`;
+			system(bg);
+
+			return {
+				ok: true,
+				mode: mode,
+				redirect_ip: redirect_ip
+			};
+		}
+	}
+};
+
+return { 'luci.g2425g': methods };

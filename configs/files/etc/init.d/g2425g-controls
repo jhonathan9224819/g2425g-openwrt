@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+START=96
+STOP=10
+
+start() {
+	[ -x /usr/libexec/g2425g-controls ] && /usr/libexec/g2425g-controls apply >/dev/null 2>&1 || true
+}
+
+stop() {
+	[ -x /usr/libexec/g2425g-controls ] && /usr/libexec/g2425g-controls clear >/dev/null 2>&1 || true
+}
+
+restart() {
+	start
+}

@@ -1,0 +1,139 @@
+#!/bin/sh
+# /www/cgi-bin/g2425g-usb
+# Authenticated zero-buffer USB file streaming CGI for OpenWrt Nokia G-2425G-A (download / preview / upload)
+# Validates LuCI session via Cookie (sysauth*) OR query param (sid=) using ubus session get.
+# Strictly blocks path traversal, symlinks, and XSS on untrusted USB files.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+jerr() {
+    printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"ok":false,"error":"%s"}\n' "$1" "$2"
+    exit 0
+}
+
+urldec() {
+    printf '%s' "$1" | awk '
+    BEGIN { hex = "0123456789abcdef" }
+    {
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (c == "%" && i + 2 <= length($0)) {
+                h1 = index(hex, tolower(substr($0, i + 1, 1))) - 1
+                h2 = index(hex, tolower(substr($0, i + 2, 1))) - 1
+                if (h1 >= 0 && h2 >= 0) {
+                    printf "%c", h1 * 16 + h2
+                    i += 2
+                    continue
+                }
+            }
+            printf "%s", c
+        }
+    }'
+}
+
+get_qp() {
+    KEY="$1"
+    printf '%s' "$QUERY_STRING" | tr '&' '\n' | awk -F= -v k="$KEY" '$1==k {sub(/^[^=]*=/,""); print; exit}'
+}
+
+# 1. Authenticate LuCI session via Cookie (sysauth* or g2425g_sid) OR ?sid=<ubus_rpc_session>
+#    (OpenWrt scopes sysauth_https cookie to path=/cgi-bin/luci/, so ?sid= bridges auth and sets
+#     a dedicated HttpOnly SameSite=Strict cookie scoped to /cgi-bin/g2425g-usb for seamless refreshes.)
+SID_FROM_QP="0"
+AUTH_SRC="none"
+SID=$(printf '%s' "$HTTP_COOKIE" | tr ';' '\n' | sed 's/^[[:space:]]*//' | awk -F= '/^(sysauth|g2425g_sid)/{print $2; exit}')
+[ -n "$SID" ] && AUTH_SRC="cookie"
+QP_SID=$(urldec "$(get_qp "sid")")
+if [ -n "$QP_SID" ]; then
+    SID="$QP_SID"
+    SID_FROM_QP="1"
+    AUTH_SRC="qp"
+fi
+SID=$(printf '%s' "$SID" | tr -cd 'A-Za-z0-9')
+OP=$(get_qp "op")
+logger -t g2425g-usb "op=${OP:-?} auth_src=${AUTH_SRC} sid_len=${#SID} https=${HTTPS:-?} port=${SERVER_PORT:-?}" 2>/dev/null || true
+[ -n "$SID" ] || jerr "401 Unauthorized" "Authentication required. Hard-refresh the router portal (Ctrl+Shift+R) and click the file button again."
+SESS=$(ubus call session get "{\"ubus_rpc_session\":\"${SID}\"}" 2>/dev/null || true)
+echo "$SESS" | grep -q '"username"' || jerr "401 Unauthorized" "Session expired. Please sign in to the router portal again."
+
+COOKIE_HDR=""
+if [ "$SID_FROM_QP" = "1" ]; then
+    SEC_ATTR=""
+    [ "$HTTPS" = "on" ] || [ "$SERVER_PORT" = "443" ] && SEC_ATTR="; Secure"
+    COOKIE_HDR=$(printf 'Set-Cookie: g2425g_sid=%s; Path=/cgi-bin/g2425g-usb; HttpOnly; SameSite=Strict%s\r\n' "$SID" "$SEC_ATTR")
+fi
+
+if [ "$OP" = "auth" ]; then
+    printf '%sContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"ok":true}\n' "$COOKIE_HDR"
+    exit 0
+fi
+
+# 2. Parse & validate mount + relative path
+MOUNT_RAW=$(urldec "$(get_qp "mount")")
+REL_RAW=$(urldec "$(get_qp "path")")
+NAME_RAW=$(urldec "$(get_qp "name")")
+
+case "$MOUNT_RAW" in
+    /mnt/[A-Za-z0-9_-]*) ;;
+    *) jerr "400 Bad Request" "Invalid USB mount" ;;
+esac
+grep -q " ${MOUNT_RAW} " /proc/mounts 2>/dev/null || jerr "404 Not Found" "USB mount not active"
+
+case "$REL_RAW" in
+    *..*|/*|*\\*) jerr "400 Bad Request" "Invalid path" ;;
+esac
+
+if [ "$OP" = "upload" ]; then
+    [ -n "$NAME_RAW" ] || jerr "400 Bad Request" "Missing filename"
+    case "$NAME_RAW" in
+        *..*|*/*|*\\*) jerr "400 Bad Request" "Invalid filename" ;;
+    esac
+    DIR_PATH="$MOUNT_RAW"
+    [ -n "$REL_RAW" ] && DIR_PATH="${MOUNT_RAW}/${REL_RAW}"
+    [ -d "$DIR_PATH" ] || jerr "404 Not Found" "Target folder not found"
+    DEST="${DIR_PATH}/${NAME_RAW}"
+    TMP_UP="${DEST}.g24part"
+    cat > "$TMP_UP" || { rm -f "$TMP_UP"; jerr "500 Internal Server Error" "Write failed"; }
+    mv -f "$TMP_UP" "$DEST" || { rm -f "$TMP_UP"; jerr "500 Internal Server Error" "Finalize failed"; }
+    sync
+    SZ=$(wc -c < "$DEST" 2>/dev/null | tr -d '[:space:]')
+    printf '%sContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"ok":true,"size":%s}\n' "$COOKIE_HDR" "${SZ:-0}"
+    exit 0
+fi
+
+[ -n "$REL_RAW" ] || jerr "400 Bad Request" "Missing file path"
+TARGET="${MOUNT_RAW}/${REL_RAW}"
+[ -f "$TARGET" ] || jerr "404 Not Found" "File not found"
+[ -L "$TARGET" ] && jerr "403 Forbidden" "Symlinks disallowed"
+
+FNAME=$(basename "$TARGET" | tr -d '"\r\n')
+SZ=$(wc -c < "$TARGET" 2>/dev/null | tr -d '[:space:]')
+EXT=$(printf '%s' "$FNAME" | awk -F. 'NF>1{print tolower($NF)}')
+
+if [ "$OP" = "preview" ]; then
+    case "$EXT" in
+        png) CT="image/png" ;;
+        jpg|jpeg) CT="image/jpeg" ;;
+        gif) CT="image/gif" ;;
+        webp) CT="image/webp" ;;
+        svg) CT="image/svg+xml" ;;
+        pdf) CT="application/pdf" ;;
+        txt|log|md|json|csv|xml|conf|ini|cfg|yaml|yml|sh|lua|uc|py|js|css|html|htm|guid) CT="text/plain; charset=utf-8" ;;
+        mp4|m4v) CT="video/mp4" ;;
+        webm) CT="video/webm" ;;
+        mp3) CT="audio/mpeg" ;;
+        wav) CT="audio/wav" ;;
+        *)
+            # For tiny extensionless files (e.g. IndexerVolumeGuid), preview as text safely
+            if [ "${SZ:-0}" -le 4096 ] 2>/dev/null; then
+                CT="text/plain; charset=utf-8"
+            else
+                CT="application/octet-stream"
+            fi
+            ;;
+    esac
+    printf '%sContent-Type: %s\r\nContent-Length: %s\r\nContent-Disposition: inline; filename="%s"\r\nCache-Control: private, max-age=60\r\n\r\n' "$COOKIE_HDR" "$CT" "${SZ:-0}" "$FNAME"
+    exec cat "$TARGET"
+fi
+
+printf '%sContent-Type: application/octet-stream\r\nContent-Length: %s\r\nContent-Disposition: attachment; filename="%s"\r\nCache-Control: no-store\r\n\r\n' "$COOKIE_HDR" "${SZ:-0}" "$FNAME"
+exec cat "$TARGET"

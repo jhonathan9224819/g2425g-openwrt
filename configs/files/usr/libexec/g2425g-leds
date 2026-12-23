@@ -1,0 +1,471 @@
+#!/bin/sh
+# Nokia G-2425G-A Enhanced Mode-Aware Front-Panel LED Daemon
+#
+# True Hardware-Faithful, High-Visibility LED Assignment (zero hardcoding):
+#   green:power / red:power : System & real-internet health across all 5 modes
+#                               (solid green = online, green 800/300ms = connecting/waiting,
+#                                red solid = offline/unplugged, red 700/300ms = optical LOS)
+#   green:wan-online        : Real internet probe (solid = verified, 800/300ms = link/no ping, off = down)
+#   green:pon (LINK)        : GPON optical sync (ACTIVE ONLY IN gpon mode; OFF in all other modes)
+#   green:auth (AUTH)       : GPON OMCI O5 auth (ACTIVE ONLY IN gpon mode; OFF in all other modes)
+#   green:wps / red:wps     : Strictly OFF unless a real WPS PBC session is active!
+#                               (driven by /etc/rc.wps/10-g2425g-wps-led or hostapd wps_status)
+#   green:voip              : Solid ON only when a SIP account is actually registered
+#   green:tel-1             : Solid ON only when registered & idle; 600/300ms off-hook;
+#                               200/200ms ringing/in-call; OFF when unregistered & on-hook
+#   green:usb               : Handled by kernel usbport trigger across ALL discovered USB ports
+#   lan-1..4 / mt76-phy0,1  : Handled by UCI netdev link-only (solid, no idle blink, PWM 255/255 max)
+#
+# Note: Nokia G-2425G-A has no tel-2 LED in hardware device tree.
+
+. /usr/share/libubox/jshn.sh
+
+D=/sys/class/leds
+FLAG=/var/run/leds-off
+PIDFILE=/var/run/g2425g-leds.pid
+WPS_FLAG=/tmp/g2425g-wps-until
+STATUS_JSON=/tmp/g2425g-led.json
+PHONE_STATE=/usr/libexec/g2425g-voice/phone-state
+LEDS="green:power red:power green:pon green:auth green:wan-online green:wps red:wps green:voip green:tel-1"
+CLAIMED=" $(uci -q show system | sed -n "s/.*\.sysfs='\(.*\)'$/\1/p" | tr '\n' ' ') "
+
+PROBE_HOSTS="1.1.1.1 8.8.8.8"
+INET_OK=0
+INET_LAST_TS=0
+INET_TTL=20
+WAKE_NOW=0
+
+ensure_usb_and_wifi_max() {
+	# Dynamically attach all available USB ports to system.led_usb (no hardcoded port count)
+	if [ -d "$D/green:usb/ports" ] && uci -q get system.led_usb >/dev/null 2>&1; then
+		local p changed=0 cur_ports
+		cur_ports=" $(uci -q get system.led_usb.port 2>/dev/null) "
+		for p in "$D/green:usb/ports"/*; do
+			[ -e "$p" ] || continue
+			local pn
+			pn=$(basename "$p")
+			case "$cur_ports" in
+				*" $pn "*) ;;
+				*)
+					uci add_list system.led_usb.port="$pn" >/dev/null 2>&1
+					changed=1
+					;;
+			esac
+			echo 1 > "$p" 2>/dev/null || true
+		done
+		if [ "$changed" = "1" ]; then
+			uci commit system >/dev/null 2>&1
+		fi
+	fi
+	# Keep PWM Wi-Fi LEDs at full max_brightness whenever linked (prevents dimming)
+	for wl in "$D"/mt76-phy*; do
+		[ -d "$wl" ] || continue
+		local mb cur
+		mb=$(cat "$wl/max_brightness" 2>/dev/null || echo 1)
+		cur=$(cat "$wl/brightness" 2>/dev/null || echo 0)
+		if [ "${cur:-0}" -gt 0 ] && [ "${cur:-0}" -lt "${mb:-1}" ]; then
+			echo "$mb" > "$wl/brightness" 2>/dev/null || true
+		fi
+	done
+}
+
+led_set() {
+	local l="$D/$1" state="$2" k prev="" cur_trig="" cur_bri=""
+	[ -d "$l" ] || return 0
+	case "$CLAIMED" in *" $1 "*) return 0 ;; esac
+	k=$(echo "$1" | tr -c 'a-z0-9\n' '_')
+	eval "prev=\$S_$k"
+	if [ "$prev" = "$state" ]; then
+		# Self-heal if external button (lights_toggle) cleared sysfs
+		cur_trig=$(cat "$l/trigger" 2>/dev/null | sed -n 's/.*\[\([^]]*\)\].*/\1/p')
+		cur_bri=$(cat "$l/brightness" 2>/dev/null)
+		case "$state" in
+			on) [ "$cur_trig" = "none" ] && [ "${cur_bri:-0}" -gt 0 ] && return 0 ;;
+			off) [ "$cur_trig" = "none" ] && [ "${cur_bri:-0}" = "0" ] && return 0 ;;
+			slow|fast|blink:*) [ "$cur_trig" = "timer" ] && return 0 ;;
+			heartbeat) [ "$cur_trig" = "heartbeat" ] && return 0 ;;
+		esac
+	fi
+	eval "S_$k=$state"
+	case "$state" in
+		off)
+			echo none > "$l/trigger" 2>/dev/null
+			echo 0 > "$l/brightness" 2>/dev/null
+			;;
+		on)
+			echo none > "$l/trigger" 2>/dev/null
+			cat "$l/max_brightness" > "$l/brightness" 2>/dev/null || echo 1 > "$l/brightness" 2>/dev/null
+			;;
+		slow)
+			echo timer > "$l/trigger" 2>/dev/null
+			echo 800 > "$l/delay_on" 2>/dev/null
+			echo 300 > "$l/delay_off" 2>/dev/null
+			;;
+		fast)
+			echo timer > "$l/trigger" 2>/dev/null
+			echo 250 > "$l/delay_on" 2>/dev/null
+			echo 150 > "$l/delay_off" 2>/dev/null
+			;;
+		blink:*)
+			local d_on d_off
+			d_on=$(echo "$state" | cut -d: -f2)
+			d_off=$(echo "$state" | cut -d: -f3)
+			[ -n "$d_on" ] || d_on=700
+			[ -n "$d_off" ] || d_off=300
+			echo timer > "$l/trigger" 2>/dev/null
+			echo "$d_on" > "$l/delay_on" 2>/dev/null
+			echo "$d_off" > "$l/delay_off" 2>/dev/null
+			;;
+		heartbeat)
+			echo heartbeat > "$l/trigger" 2>/dev/null
+			;;
+	esac
+}
+
+forget() {
+	local l k
+	for l in $LEDS; do
+		k=$(echo "$l" | tr -c 'a-z0-9\n' '_')
+		eval "S_$k="
+	done
+}
+
+on_usr1() {
+	WAKE_NOW=1
+	INET_LAST_TS=0
+	forget
+}
+trap on_usr1 USR1
+
+read_uptime_s() {
+	awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0
+}
+
+detect_sta_sec() {
+	uci -q show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.]*\)\.mode='sta'$/\1/p" | head -n 1
+}
+
+detect_relay_active() {
+	if uci -q show network 2>/dev/null | grep -q "\.proto='relay'$"; then
+		echo 1
+	else
+		echo 0
+	fi
+}
+
+if_is_up() {
+	ubus -t 2 call "network.interface.$1" status 2>/dev/null | grep -q '"up": true'
+}
+
+has_default_route() {
+	[ -n "$(ip -4 route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ]
+}
+
+probe_internet() {
+	local now h gw
+	now=$(read_uptime_s)
+	if ! has_default_route; then
+		INET_OK=0
+		INET_LAST_TS="$now"
+		return 1
+	fi
+	if [ "$INET_LAST_TS" -gt 0 ] && [ $((now - INET_LAST_TS)) -lt "$INET_TTL" ]; then
+		[ "$INET_OK" = "1" ] && return 0 || return 1
+	fi
+	INET_LAST_TS="$now"
+	for h in $PROBE_HOSTS; do
+		if ping -c 1 -W 2 "$h" >/dev/null 2>&1; then
+			INET_OK=1
+			return 0
+		fi
+	done
+	gw=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')
+	if [ -n "$gw" ] && ping -c 1 -W 1 "$gw" >/dev/null 2>&1; then
+		if nslookup -timeout=2 openwrt.org >/dev/null 2>&1; then
+			INET_OK=1
+			return 0
+		fi
+	fi
+	INET_OK=0
+	return 1
+}
+
+read_gpon_files() {
+	GPON_PHASE=""
+	GPON_ONU="O1"
+	GPON_CARRIER=0
+	[ -r /var/run/g2425g-fibre/phase ] && GPON_PHASE=$(tr -d '\r\n' < /var/run/g2425g-fibre/phase 2>/dev/null)
+	if [ -r /sys/class/net/pon0/carrier ]; then
+		[ "$(cat /sys/class/net/pon0/carrier 2>/dev/null)" = "1" ] && GPON_CARRIER=1
+	fi
+	if [ -r /var/run/g2425g-omci/status.json ]; then
+		local onu_num
+		onu_num=$(sed -n 's/.*"onu_state":\([0-9][0-9]*\).*/\1/p' /var/run/g2425g-omci/status.json 2>/dev/null | head -n 1)
+		if [ -n "$onu_num" ] && [ "$onu_num" -gt 0 ]; then
+			GPON_ONU="O$onu_num"
+		elif [ "$GPON_CARRIER" = "1" ]; then
+			GPON_ONU="O5"
+		fi
+	elif [ "$GPON_CARRIER" = "1" ]; then
+		GPON_ONU="O5"
+	fi
+}
+
+wps_is_active() {
+	# Check WPS button timer file first
+	if [ -r "$WPS_FLAG" ]; then
+		local now until
+		now=$(read_uptime_s)
+		until=$(cat "$WPS_FLAG" 2>/dev/null || echo 0)
+		if [ "${until:-0}" -gt "$now" ]; then
+			return 0
+		fi
+		rm -f "$WPS_FLAG" 2>/dev/null
+	fi
+	# Also check live hostapd WPS PBC status dynamically
+	local obj
+	for obj in $(ubus -S list hostapd.* 2>/dev/null); do
+		if ubus -t 1 call "$obj" wps_status 2>/dev/null | grep -qi '"pbc_status": *"Active"'; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+phone_leds() {
+	local k v registered="0" hook="" state="" voip="off" tel="off"
+	if pidof asterisk >/dev/null 2>&1 && [ -x "$PHONE_STATE" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				registered) registered="$v" ;;
+				hook) hook="$v" ;;
+				line) state="$v" ;;
+			esac
+		done <<EOF
+$("$PHONE_STATE" 2>/dev/null)
+EOF
+		[ "$registered" = "1" ] && voip="on"
+		# Only light TEL1 when a phone is actually off-hook/ringing OR SIP account is registered & ready!
+		if [ "$hook" = "off" ]; then
+			tel="blink:600:300"
+		elif [ -n "$state" ] && [ "$state" != "idle" ]; then
+			tel="blink:200:200"
+		elif [ "$registered" = "1" ]; then
+			tel="on"
+		else
+			tel="off"
+		fi
+	fi
+	PHONE_VOIP="$voip"
+	PHONE_TEL1="$tel"
+	led_set green:voip "$voip"
+	led_set green:tel-1 "$tel"
+}
+
+write_status_json() {
+	local mode="$1" st="$2" color="$3" reason="$4" inet="$5"
+	local pwr_g="$6" pwr_r="$7" wan_l="$8" pon_l="$9" auth_l="${10}" wps_g="${11}" wps_r="${12}"
+	local usb_b=0
+	[ -r "$D/green:usb/brightness" ] && usb_b=$(cat "$D/green:usb/brightness" 2>/dev/null || echo 0)
+	local usb_s="off"
+	[ "${usb_b:-0}" -gt 0 ] && usb_s="on"
+	local tmp="${STATUS_JSON}.tmp"
+	printf '{"mode":"%s","state":"%s","color":"%s","reason":"%s","internet_ok":%s,"ts":%s,"leds":{"green:power":"%s","red:power":"%s","green:wan-online":"%s","green:pon":"%s","green:auth":"%s","green:wps":"%s","red:wps":"%s","green:voip":"%s","green:tel-1":"%s","green:usb":"%s"}}\n' \
+		"$mode" "$st" "$color" "$reason" "$inet" "$(read_uptime_s)" \
+		"$pwr_g" "$pwr_r" "$wan_l" "$pon_l" "$auth_l" "$wps_g" "$wps_r" "$PHONE_VOIP" "$PHONE_TEL1" "$usb_s" > "$tmp" 2>/dev/null
+	mv -f "$tmp" "$STATUS_JSON" 2>/dev/null
+}
+
+update_mode_leds() {
+	local sta_sec sta_ssid sta_dis has_relay wan_dev dhcp_ign
+	local wwan_up=0 wan_up=0 relay_run=0 inet=0 carrier=0
+	local mode="ap_bridge" state="offline" color="red" reason=""
+	local pwr_g="on" pwr_r="off" wan_l="off" pon_l="off" auth_l="off" wps_g="off" wps_r="off"
+
+	sta_sec=$(detect_sta_sec)
+	sta_ssid=""
+	sta_dis="0"
+	if [ -n "$sta_sec" ]; then
+		sta_ssid=$(uci -q get "wireless.$sta_sec.ssid" 2>/dev/null)
+		sta_dis=$(uci -q get "wireless.$sta_sec.disabled" 2>/dev/null)
+		[ -n "$sta_dis" ] || sta_dis="0"
+	fi
+	has_relay=$(detect_relay_active)
+	wan_dev=$(uci -q get network.wan.device 2>/dev/null)
+	dhcp_ign=$(uci -q get dhcp.lan.ignore 2>/dev/null)
+	[ -n "$dhcp_ign" ] || dhcp_ign="0"
+
+	if_is_up wwan && wwan_up=1
+	if_is_up wan && wan_up=1
+	pidof relayd >/dev/null 2>&1 && relay_run=1
+
+	# Match portal mode precedence identically
+	if [ -n "$sta_ssid" ] && [ "$sta_dis" != "1" ] && { [ "$wwan_up" = "1" ] || [ "$wan_up" = "0" ]; }; then
+		if [ "$has_relay" = "1" ]; then
+			mode="repeater_relayd"
+		else
+			mode="repeater_wwan"
+		fi
+	elif echo "$wan_dev" | grep -q '^pon'; then
+		mode="gpon"
+	elif echo "$wan_dev" | grep -q '^lan'; then
+		mode="router"
+	elif [ "$dhcp_ign" != "1" ]; then
+		mode="router"
+	else
+		mode="ap_bridge"
+	fi
+
+	# Real internet probe (cached 20s)
+	if [ "$wwan_up" = "1" ] || [ "$wan_up" = "1" ] || [ "$mode" = "ap_bridge" ]; then
+		probe_internet && inet=1
+	else
+		INET_OK=0
+		inet=0
+	fi
+
+	local safe_ssid
+	safe_ssid=$(printf '%s' "$sta_ssid" | tr -d '"\\')
+
+	# WPS LED stays strictly OFF unless a real WPS PBC session is active!
+	if wps_is_active; then
+		wps_g="fast"
+	fi
+
+	case "$mode" in
+		gpon)
+			read_gpon_files
+			if [ "$GPON_CARRIER" = "1" ] || [ "$GPON_ONU" = "O5" ]; then
+				pon_l="on"
+				auth_l="on"
+			elif [ "$GPON_ONU" = "O2" ] || [ "$GPON_ONU" = "O3" ] || [ "$GPON_ONU" = "O4" ]; then
+				pon_l="on"
+				auth_l="blink:800:300"
+			else
+				pon_l="blink:800:300"
+				auth_l="off"
+			fi
+
+			if [ "$GPON_ONU" = "O5" ] && [ "$inet" = "1" ]; then
+				pwr_g="on"; pwr_r="off"; wan_l="on"
+				state="online"; color="green"; reason="GPON O5 Online — Internet Verified"
+			elif [ "$GPON_ONU" = "O5" ] && [ "$wan_up" = "1" ]; then
+				pwr_g="blink:800:300"; pwr_r="off"; wan_l="blink:800:300"
+				state="connecting"; color="amber"; reason="GPON O5 Up — No Internet Response"
+			elif [ "$GPON_ONU" = "O2" ] || [ "$GPON_ONU" = "O3" ] || [ "$GPON_ONU" = "O4" ]; then
+				pwr_g="blink:800:300"; pwr_r="off"; wan_l="off"
+				state="connecting"; color="amber"; reason="GPON Registering ($GPON_ONU)"
+			else
+				pwr_g="off"; pwr_r="blink:700:300"; wan_l="off"
+				state="offline"; color="red"; reason="GPON fiber disconnected (Optical LOS)"
+			fi
+			;;
+
+		router)
+			pon_l="off"; auth_l="off"
+			if [ -n "$wan_dev" ] && [ -r "/sys/class/net/$wan_dev/carrier" ]; then
+				[ "$(cat "/sys/class/net/$wan_dev/carrier" 2>/dev/null)" = "1" ] && carrier=1
+			fi
+			if [ "$wan_up" = "1" ] && [ "$inet" = "1" ]; then
+				pwr_g="on"; pwr_r="off"; wan_l="on"
+				state="online"; color="green"; reason="Ethernet WAN (${wan_dev:-wan}) Online — Internet Verified"
+			elif [ "$wan_up" = "1" ] || [ "$carrier" = "1" ]; then
+				pwr_g="blink:800:300"; pwr_r="off"; wan_l="blink:800:300"
+				state="connecting"; color="amber"; reason="Ethernet WAN (${wan_dev:-wan}) linked — No Internet"
+			else
+				pwr_g="off"; pwr_r="on"; wan_l="off"
+				state="offline"; color="red"; reason="Ethernet WAN (${wan_dev:-wan}) disconnected"
+			fi
+			;;
+
+		ap_bridge)
+			pon_l="off"; auth_l="off"
+			if [ "$inet" = "1" ]; then
+				pwr_g="on"; pwr_r="off"; wan_l="on"
+				state="online"; color="green"; reason="Wired Bridge / AP Online — Upstream Active"
+			else
+				pwr_g="blink:800:300"; pwr_r="off"; wan_l="off"
+				state="connecting"; color="amber"; reason="Wired Bridge / AP Ready — Waiting for main router"
+			fi
+			;;
+
+		repeater_relayd)
+			pon_l="off"; auth_l="off"
+			if [ "$wwan_up" = "1" ] && [ "$relay_run" = "1" ] && [ "$inet" = "1" ]; then
+				pwr_g="on"; pwr_r="off"; wan_l="on"
+				state="online"; color="green"; reason="L2 Repeater connected to $safe_ssid — Internet Verified"
+			elif [ "$wwan_up" = "1" ]; then
+				pwr_g="blink:800:300"; pwr_r="off"; wan_l="blink:800:300"
+				if [ "$relay_run" = "0" ]; then
+					reason="L2 Repeater ($safe_ssid) — starting relayd"
+				else
+					reason="L2 Repeater ($safe_ssid) — No Internet Response"
+				fi
+				state="connecting"; color="amber"
+			else
+				pwr_g="off"; pwr_r="on"; wan_l="off"
+				state="offline"; color="red"; reason="L2 Repeater disconnected ($safe_ssid)"
+			fi
+			;;
+
+		repeater_wwan)
+			pon_l="off"; auth_l="off"
+			if [ "$wwan_up" = "1" ] && [ "$inet" = "1" ]; then
+				pwr_g="on"; pwr_r="off"; wan_l="on"
+				state="online"; color="green"; reason="NAT Client connected to $safe_ssid — Internet Verified"
+			elif [ "$wwan_up" = "1" ]; then
+				pwr_g="blink:800:300"; pwr_r="off"; wan_l="blink:800:300"
+				state="connecting"; color="amber"; reason="NAT Client ($safe_ssid) — No Internet Response"
+			else
+				pwr_g="off"; pwr_r="on"; wan_l="off"
+				state="offline"; color="red"; reason="NAT Client disconnected ($safe_ssid)"
+			fi
+			;;
+	esac
+
+	led_set green:power "$pwr_g"
+	led_set red:power "$pwr_r"
+	led_set green:wan-online "$wan_l"
+	led_set green:pon "$pon_l"
+	led_set green:auth "$auth_l"
+	led_set green:wps "$wps_g"
+	led_set red:wps "$wps_r"
+
+	phone_leds
+	write_status_json "$mode" "$state" "$color" "$reason" "$inet" \
+		"$pwr_g" "$pwr_r" "$wan_l" "$pon_l" "$auth_l" "$wps_g" "$wps_r"
+}
+
+if [ "$1" = "off" ]; then
+	for l in $LEDS; do
+		led_set "$l" off
+	done
+	led_set green:power on
+	exit 0
+fi
+
+if [ "$1" = "once" ]; then
+	ensure_usb_and_wifi_max
+	update_mode_leds
+	exit 0
+fi
+
+echo $$ > "$PIDFILE"
+trap 'rm -f "$PIDFILE"; exit 0' INT TERM
+
+ensure_usb_and_wifi_max
+
+while :; do
+	WAKE_NOW=0
+	if [ -e "$FLAG" ]; then
+		forget
+	else
+		ensure_usb_and_wifi_max
+		update_mode_leds
+	fi
+	i=0
+	while [ "$i" -lt 4 ] && [ "$WAKE_NOW" = "0" ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+done

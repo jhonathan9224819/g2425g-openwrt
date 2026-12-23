@@ -1,0 +1,3 @@
+#!/bin/sh
+PID=$(cat /var/run/g2425g-leds.pid 2>/dev/null)
+[ -n "$PID" ] && kill -USR1 "$PID" 2>/dev/null || true
