@@ -226,9 +226,12 @@ function sanitize_cidrs(raw) {
 function build_local_allow_v4(scope, lan_cidr, allow_cidrs) {
 	let list = [];
 	let seen = {};
+	// Always include 0.0.0.0 (DHCPDISCOVER/DHCPREQUEST), 169.254.0.0/16 (link-local),
+	// 224.0.0.0/4 (multicast/mDNS), and 255.255.255.255 (broadcast) so new LAN/Wi-Fi
+	// clients obtain IP addresses cleanly while public WWW stays blocked.
 	let base = (scope == 'lan_only')
-		? [ lan_cidr, '224.0.0.0/4', '255.255.255.255' ]
-		: [ lan_cidr, '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '255.255.255.255' ];
+		? [ lan_cidr, '0.0.0.0', '169.254.0.0/16', '224.0.0.0/4', '255.255.255.255' ]
+		: [ lan_cidr, '0.0.0.0', '169.254.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '255.255.255.255' ];
 	for (let x in base) {
 		if (x && !seen[x]) { seen[x] = true; push(list, x); }
 	}
@@ -600,7 +603,8 @@ function apply_nft_bridge(eval_res, lan_cidr, lan_ip) {
 
 	let gwb = eval_res.global_www_block || { enabled: false, scope: 'intranet', allow_cidrs: [], exempt_macs: [] };
 	let allow_v4_str = build_local_allow_v4(gwb.scope, lan_cidr, gwb.allow_cidrs);
-	let allow_v6_str = 'fe80::/10, ff00::/8, fd00::/8';
+	// Include :: (IPv6 DAD/RS/DHCPv6 unspecified source) alongside link-local/multicast/ULA
+	let allow_v6_str = '::, fe80::/10, ff00::/8, fd00::/8';
 
 	let lines = [];
 	push(lines, `table bridge ${NFT_BRIDGE_TABLE} {`);
@@ -617,6 +621,8 @@ function apply_nft_bridge(eval_res, lan_cidr, lan_ip) {
 			continue;
 		}
 		if (e.internet_off) {
+			push(lines, `    ether saddr ${m} udp sport 68 udp dport 67 accept`);
+			push(lines, `    ether daddr ${m} udp sport 67 udp dport 68 accept`);
 			push(lines, `    ether saddr ${m} ip daddr != { ${allow_v4_str} } counter drop`);
 			push(lines, `    ether daddr ${m} ip saddr != { ${allow_v4_str} } counter drop`);
 			push(lines, `    ether saddr ${m} ip6 daddr != { ${allow_v6_str} } counter drop`);
@@ -656,6 +662,10 @@ function apply_nft_bridge(eval_res, lan_cidr, lan_ip) {
 	push(lines, '  }');
 	if (gwb.enabled) {
 		push(lines, '  chain global_www {');
+		// Always allow DHCPv4 & DHCPv6 before any WWW drops so connecting clients get IPs cleanly
+		push(lines, '    udp sport 68 udp dport 67 return');
+		push(lines, '    udp sport 67 udp dport 68 return');
+		push(lines, '    udp dport { 546, 547 } return');
 		if (length(gwb.exempt_macs) > 0) {
 			let ex_str = join(', ', gwb.exempt_macs);
 			push(lines, `    ether saddr { ${ex_str} } return`);
